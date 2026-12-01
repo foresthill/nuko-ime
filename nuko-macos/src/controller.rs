@@ -1550,6 +1550,46 @@ impl NukoInputController {
         use crate::commit::FKeyConversion;
         use nuko_core::input::{to_alnum_fkey, to_halfwidth_katakana, to_hiragana, to_katakana};
 
+        // ★ segmented モード: かな系 F キー (F6/F7/F8) は **focused 文節だけ** を変換する。
+        //   composition 全体を変換して分割を潰すと「F6 で文全体が平仮名になる」バグになる
+        //   (2026-12-01 報告)。英数系 (F9/F10) は per-segment の生ローマ字を保持していない
+        //   (Segment は reading=かな のみ) ため、ここでは扱わず従来の whole-composition へ落とす。
+        let kana_fkey = matches!(
+            kind,
+            FKeyConversion::Hiragana | FKeyConversion::Katakana | FKeyConversion::HalfwidthKatakana
+        );
+        if kana_fkey {
+            let segmented_result = {
+                let mut state = self.ivars().state.borrow_mut();
+                if let Some(seg) = state.segmented.as_mut() {
+                    if let Some(reading) = seg.focused_segment().map(|s| s.reading.clone()) {
+                        let converted = match kind {
+                            FKeyConversion::Hiragana => to_hiragana(&reading),
+                            FKeyConversion::Katakana => to_katakana(&reading),
+                            FKeyConversion::HalfwidthKatakana => to_halfwidth_katakana(&reading),
+                            // kana_fkey が true の枝なので英数系は来ない。
+                            FKeyConversion::FullwidthAlnum | FKeyConversion::HalfwidthAlnum => {
+                                unreachable!("kana_fkey はかな系のみ")
+                            }
+                        };
+                        seg.set_focused_surface(converted, reading);
+                    }
+                    let surface = seg.current_surface();
+                    let (start, len) = seg.focused_surface_range_utf16();
+                    Some((surface, start, len))
+                } else {
+                    None
+                }
+            };
+            if let Some((surface, start, len)) = segmented_result {
+                // かな系 F キーを押したら英数サイクルはリセットする (flat 経路と同様)。
+                self.ivars().state.borrow_mut().fkey_alnum_stage = 0;
+                Self::hide_candidate_panel();
+                Self::set_marked_text_focused(client, &surface, start, len);
+                return;
+            }
+        }
+
         let reading = self.ivars().state.borrow().composition.clone();
 
         // F9/F10 (英数) は「かな」でなく**打った生ローマ字**を変換する。連打で
