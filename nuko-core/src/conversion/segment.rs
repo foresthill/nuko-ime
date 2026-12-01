@@ -185,6 +185,22 @@ impl SegmentedConversion {
         self.segments.get_mut(self.focused)
     }
 
+    /// focused 文節の表層を文字種変換結果 `surface` に差し替える (F6/F7/F8 用)。
+    ///
+    /// `reading` は学習キー。変換候補を候補先頭に積んで選択する (既存候補は保持)。
+    /// focused が無い (空) 場合は何もしない。**他文節・分割・focus 位置は不変**なので、
+    /// 「focused だけ文字種変換し、残りの文節は保つ」が成立する (F6 で文全体が平仮名に
+    /// なる 2026-12-01 のバグはこれが無く composition 全体を変換していたため)。
+    pub fn set_focused_surface(&mut self, surface: impl Into<String>, reading: impl Into<String>) {
+        if let Some(seg) = self.focused_segment_mut() {
+            seg.candidates.insert(
+                0,
+                super::Candidate::new(surface, reading).with_source(super::CandidateSource::User),
+            );
+            seg.selected = 0;
+        }
+    }
+
     /// `index` 番目の文節にフォーカスを移す (範囲外なら何もしない)
     pub fn focus(&mut self, index: usize) {
         if index < self.segments.len() {
@@ -332,6 +348,34 @@ mod tests {
             seg.select(1);
         }
         assert_eq!(sc.current_surface(), "私のナマエ");
+    }
+
+    #[test]
+    fn set_focused_surface_converts_only_focused_segment() {
+        // F6 相当: focused 文節だけ別表層へ差し替え、他文節・分割・focus は保つ。
+        let mut sc = sample_segmented();
+        sc.focus(2); // なまえ (既定 名前)
+        sc.set_focused_surface("なまえ", "なまえ");
+        assert_eq!(
+            sc.current_surface(),
+            "私のなまえ",
+            "focused だけ変換・他は不変"
+        );
+        assert_eq!(sc.len(), 3, "分割は保たれる (文全体化しない)");
+        assert_eq!(sc.focused, 2, "focus 位置は不変");
+        sc.focus(0);
+        assert_eq!(
+            sc.focused_segment().and_then(|s| s.surface()),
+            Some("私"),
+            "先頭文節は触らない"
+        );
+    }
+
+    #[test]
+    fn set_focused_surface_on_empty_is_noop() {
+        let mut sc = SegmentedConversion::default();
+        sc.set_focused_surface("あ", "あ"); // panic しない
+        assert!(sc.is_empty());
     }
 
     #[test]
