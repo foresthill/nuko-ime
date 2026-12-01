@@ -1548,7 +1548,9 @@ impl NukoInputController {
     /// 差し替えて marked text を更新する。**確定しない**ので変換状態のまま残り、Enter で確定。
     fn apply_fkey_conversion(&self, client: &AnyObject, kind: crate::commit::FKeyConversion) {
         use crate::commit::FKeyConversion;
-        use nuko_core::input::{to_alnum_fkey, to_halfwidth_katakana, to_hiragana, to_katakana};
+        use nuko_core::input::{
+            raw_for_kana_range, to_alnum_fkey, to_halfwidth_katakana, to_hiragana, to_katakana,
+        };
 
         // ★ segmented モード: かな系 F キー (F6/F7/F8) は **focused 文節だけ** を変換する。
         //   composition 全体を変換して分割を潰すと「F6 で文全体が平仮名になる」バグになる
@@ -1587,6 +1589,52 @@ impl NukoInputController {
                 Self::hide_candidate_panel();
                 Self::set_marked_text_focused(client, &surface, start, len);
                 return;
+            }
+        }
+
+        // ★ segmented モード: 英数系 F キー (F9/F10) も **focused 文節だけ** を変換する (#250)。
+        //   変換源は「かな」でなく **打った生ローマ字** (raw_input)。Segment は reading(かな) しか
+        //   持たないため、focused 文節のかな範囲に対応する生ローマ字を raw_for_kana_range で
+        //   切り出す (shi/si などの打ち分けを推測せず復元できる = 案A)。境界がかな単位の途中
+        //   等で切り出せない稀なケースは None を返し、従来の whole-composition 経路へ
+        //   フォールバックする (推測しない)。
+        let alnum_fkey = matches!(
+            kind,
+            FKeyConversion::FullwidthAlnum | FKeyConversion::HalfwidthAlnum
+        );
+        if alnum_fkey {
+            let seg_raw = {
+                let state = self.ivars().state.borrow();
+                state.segmented.as_ref().and_then(|seg| {
+                    let (ks, ke) = seg.focused_reading_range();
+                    raw_for_kana_range(&state.raw_input, ks, ke)
+                })
+            };
+            if let Some(seg_raw) = seg_raw {
+                let fullwidth = matches!(kind, FKeyConversion::FullwidthAlnum);
+                let stage = self.ivars().state.borrow().fkey_alnum_stage;
+                let converted = to_alnum_fkey(&seg_raw, fullwidth, stage);
+                // 次の連打で小文字→大文字→先頭大文字 を循環する (段階は focused 移動時に
+                // handle_segment_focus_shift が 0 へリセットする)。
+                self.ivars().state.borrow_mut().fkey_alnum_stage = (stage + 1) % 3;
+                let segmented_result = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some(seg) = state.segmented.as_mut() {
+                        // reading(学習キー) は生ローマ字にする。かな読みをキーにすると
+                        // 「し→shi」のような英数が頻度学習に混ざるため (flat 経路と同方針)。
+                        seg.set_focused_surface(converted, seg_raw);
+                        let surface = seg.current_surface();
+                        let (start, len) = seg.focused_surface_range_utf16();
+                        Some((surface, start, len))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((surface, start, len)) = segmented_result {
+                    Self::hide_candidate_panel();
+                    Self::set_marked_text_focused(client, &surface, start, len);
+                    return;
+                }
             }
         }
 
@@ -2485,6 +2533,10 @@ impl NukoInputController {
                 new_focus_range = Some(segmented.focused_surface_range_utf16());
                 new_candidates = Some(Self::candidate_list_from_segment(segmented, focused));
             }
+            // 文節フォーカスを移したら F9/F10 の英数連打サイクルをリセットする。
+            // これが無いと、別の文節へ移って F9 を押したとき前の文節での段階
+            // (大文字/先頭大文字) を引き継いでしまう (#250)。
+            state.fkey_alnum_stage = 0;
             if let Some(list) = new_candidates.take() {
                 state.candidates = Some(list);
             }

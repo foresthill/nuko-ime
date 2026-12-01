@@ -226,6 +226,49 @@ fn is_vowel(c: char) -> bool {
     matches!(c, 'a' | 'i' | 'u' | 'e' | 'o')
 }
 
+/// 生ローマ字 `raw` のうち、変換後かな読みの char 範囲 `[kana_start, kana_end)` に
+/// 対応する生ローマ字の部分文字列を返す（F9/F10 を文節単位に効かせる #250 用）。
+///
+/// [`RomajiConverter`] と同じ規則で 1 文字ずつ変換し、「生ローマ字を c 文字消費した時点で
+/// 何文字のかなが確定したか」の対応表を作る。文節境界（かな char 位置）がこの対応表に
+/// **ちょうど一致したときだけ** 生ローマ字を切り出す。一致しない場合
+/// （1 入力が複数かなを同時に生む「きょ」の途中など、実際には文節境界が来ない位置）は
+/// 推測を避けて `None` を返し、呼び出し側は従来の文全体変換へフォールバックする。
+///
+/// # 例
+/// - `raw_for_kana_range("watashinonamae", 0, 3)` → `Some("watashi")`（わたし）
+/// - `raw_for_kana_range("watashinonamae", 3, 4)` → `Some("no")`（の）
+/// - 範囲が逆 / 境界不一致 → `None`
+#[must_use]
+pub fn raw_for_kana_range(raw: &str, kana_start: usize, kana_end: usize) -> Option<String> {
+    if kana_end < kana_start {
+        return None;
+    }
+    let raw_chars: Vec<char> = raw.chars().collect();
+    let mut conv = RomajiConverter::new();
+    let mut kana_len = 0usize;
+    // kana_after[c] = 生ローマ字を c 文字消費した後のかな確定文字数。
+    //   最後の 1 文字の後だけ flush を適用して末尾の "n"→"ん" を確定させる
+    //   （文節変換は入力完了後なので buffer は flush 済みの状態に一致する）。
+    let mut kana_after = Vec::with_capacity(raw_chars.len() + 1);
+    kana_after.push(0usize); // c = 0（何も消費していない）
+    for (i, &c) in raw_chars.iter().enumerate() {
+        kana_len += conv.input(c).chars().count();
+        if i + 1 == raw_chars.len() {
+            kana_len += conv.flush().chars().count();
+        }
+        kana_after.push(kana_len);
+    }
+    // 境界 kana_start / kana_end にちょうど一致する最小の消費文字数を探す。
+    // 一致が無い = 境界がかな単位の途中（きょ の き|ょ 等）→ 推測せず None。
+    let start = kana_after.iter().position(|&k| k == kana_start)?;
+    let end = kana_after.iter().position(|&k| k == kana_end)?;
+    if end < start {
+        return None;
+    }
+    Some(raw_chars[start..end].iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +641,92 @@ mod tests {
             conv.convert("watashihagakuseidesu").unwrap(),
             "わたしはがくせいです"
         );
+    }
+
+    // ===== raw_for_kana_range: F9/F10 文節単位化 (#250) =====
+
+    #[test]
+    fn raw_for_kana_range_splits_by_bunsetsu() {
+        // "watashinonamae" → わたし(0..3) / の(3..4) / なまえ(4..7)
+        // 各文節のかな範囲から、打った生ローマ字をそのまま復元する。
+        assert_eq!(
+            raw_for_kana_range("watashinonamae", 0, 3).as_deref(),
+            Some("watashi"),
+            "わたし"
+        );
+        assert_eq!(
+            raw_for_kana_range("watashinonamae", 3, 4).as_deref(),
+            Some("no"),
+            "の"
+        );
+        assert_eq!(
+            raw_for_kana_range("watashinonamae", 4, 7).as_deref(),
+            Some("namae"),
+            "なまえ"
+        );
+    }
+
+    #[test]
+    fn raw_for_kana_range_preserves_shi_variants() {
+        // 案B（reading からの逆変換）では推測になる「し = shi/si」を、
+        // 生ローマ字をそのまま切り出すことで**打った通り**に復元する（#250 の肝）。
+        assert_eq!(
+            raw_for_kana_range("shiti", 0, 1).as_deref(),
+            Some("shi"),
+            "shi と打てば shi"
+        );
+        assert_eq!(
+            raw_for_kana_range("siti", 0, 1).as_deref(),
+            Some("si"),
+            "si と打てば si"
+        );
+    }
+
+    #[test]
+    fn raw_for_kana_range_handles_sokuon_and_n() {
+        // 促音・撥音をまたぐ範囲でも生ローマ字を取りこぼさない。
+        // "nippon" → にっぽん (4 かな、全体)
+        assert_eq!(
+            RomajiConverter::new()
+                .convert("nippon")
+                .unwrap()
+                .chars()
+                .count(),
+            4
+        );
+        assert_eq!(
+            raw_for_kana_range("nippon", 0, 4).as_deref(),
+            Some("nippon")
+        );
+        // "konnban" → こんばん (4 かな): nn→ん の後に子音 b を挟む境界でも全体復元。
+        assert_eq!(
+            raw_for_kana_range("konnban", 0, 4).as_deref(),
+            Some("konnban")
+        );
+    }
+
+    #[test]
+    fn raw_for_kana_range_whole_reading() {
+        // 全範囲 [0, total) は生ローマ字全体を返す。
+        assert_eq!(
+            raw_for_kana_range("howaito", 0, 4).as_deref(),
+            Some("howaito"),
+            "ほわいと 全体"
+        );
+    }
+
+    #[test]
+    fn raw_for_kana_range_returns_none_on_bad_range() {
+        // 逆範囲 → None
+        assert_eq!(raw_for_kana_range("watashi", 3, 1), None);
+        // かな単位の途中で切る境界（きょ の き|ょ = kana index 1）→ 推測せず None
+        //   "kyouto" → きょうと。き と ょ の間 (index 1) は生ローマ字の境界に無い。
+        assert_eq!(
+            raw_for_kana_range("kyouto", 1, 2),
+            None,
+            "きょ の途中は None"
+        );
+        // 範囲外（total 超え）→ None
+        assert_eq!(raw_for_kana_range("abc", 0, 99), None);
     }
 }
