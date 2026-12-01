@@ -861,6 +861,41 @@ mod tests {
     }
 
     #[test]
+    fn segmented_fkey_commits_alnum_surface_and_learns_kana_reading() {
+        // F9/F10/F6…（文節単位の文字種変換）後の確定不変条件 (#250, 2026-12-02 の 3 バグ):
+        //   focused 文節に「表層=英数 / 読み=かな」の候補を先頭挿入して選択した状態で、
+        //   ① commit_text は見えている英数表層を連結する（bug 1: 表層と確定の不整合を防ぐ）
+        //   ② 学習対象の reading は **かな** のまま（bug 2/3: romaji 読みで文節学習・再分割が
+        //      壊れるのを防ぐ）。
+        let mut state = segmented_state(
+            vec![
+                Segment::new("だれか", vec![cand("誰か", "だれか", 100)]),
+                Segment::new("の", vec![cand("の", "の", 100)]),
+                Segment::new("なまえ", vec![cand("名前", "なまえ", 100)]),
+            ],
+            2,
+        );
+        // controller の F9/F10 経路が行う差し替えを再現: focused(なまえ) に
+        // 表層=英数 "namae" / 読み=かな "なまえ" を先頭挿入して選択。
+        if let Some(seg) = state.segmented.as_mut() {
+            seg.set_focused_surface("namae", "なまえ");
+        }
+
+        let d = decide_commit(&state);
+        assert_eq!(
+            d.commit_text, "誰かのnamae",
+            "★ 見えている英数表層がそのまま確定される (bug 1)"
+        );
+        assert_eq!(d.learn_targets.len(), 3);
+        let namae = &d.learn_targets[2];
+        assert_eq!(namae.surface, "namae");
+        assert_eq!(
+            namae.reading, "なまえ",
+            "★ 学習キーは romaji でなく かな (bug 2/3)"
+        );
+    }
+
+    #[test]
     fn segmented_commits_full_sentence_even_when_focused_changed() {
         // 「よろしくお願いいたします」パターン: 焦点を最後の segment に動かして
         // その候補を切替えた場合、前半 segment が消失しないことを保証

@@ -174,6 +174,27 @@ impl SegmentedConversion {
         (start, len)
     }
 
+    /// focused 文節の **読み (かな) の、全読み内での char 範囲** `[start, end)` を返す。
+    ///
+    /// 単位は char（UTF-16 ではない）。F9/F10 を文節単位に効かせる際
+    /// ([`crate::input::raw_for_kana_range`] と組み合わせ) に、focused 文節のかな範囲を
+    /// 生ローマ字へ写すために使う。`focused_surface_range_utf16` が **表層** の範囲なのに対し、
+    /// こちらは **読み** の範囲である点が異なる。
+    #[must_use]
+    pub fn focused_reading_range(&self) -> (usize, usize) {
+        let start: usize = self
+            .segments
+            .iter()
+            .take(self.focused)
+            .map(|s| s.reading.chars().count())
+            .sum();
+        let len = self
+            .segments
+            .get(self.focused)
+            .map_or(0, |s| s.reading.chars().count());
+        (start, start + len)
+    }
+
     /// フォーカス中の文節
     #[must_use]
     pub fn focused_segment(&self) -> Option<&Segment> {
@@ -515,6 +536,22 @@ mod tests {
         // 任意 focus 後も current_surface は全文節を返す
         sc.focus(1);
         assert_eq!(sc.current_surface(), "ΑΒΓ");
+    }
+
+    #[test]
+    fn focused_reading_range_tracks_focus() {
+        // 「わたし」「の」「なまえ」: 読みは 3/1/3 char。表層範囲とは別物。
+        let mut sc = SegmentedConversion::new(vec![
+            Segment::new("わたし", vec![cand("私", "わたし", 100)]),
+            Segment::new("の", vec![cand("の", "の", 100)]),
+            Segment::new("なまえ", vec![cand("名前", "なまえ", 100)]),
+        ]);
+        sc.focus(0);
+        assert_eq!(sc.focused_reading_range(), (0, 3), "わたし = [0,3)");
+        sc.focus(1);
+        assert_eq!(sc.focused_reading_range(), (3, 4), "の = [3,4)");
+        sc.focus(2);
+        assert_eq!(sc.focused_reading_range(), (4, 7), "なまえ = [4,7)");
     }
 
     #[test]

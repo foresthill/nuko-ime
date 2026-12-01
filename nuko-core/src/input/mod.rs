@@ -10,4 +10,4 @@ pub use kana::{
     to_alnum_fkey, to_fullwidth_ascii, to_halfwidth_ascii, to_halfwidth_katakana, to_hiragana,
     to_katakana, KanaType,
 };
-pub use romaji::RomajiConverter;
+pub use romaji::{raw_for_kana_range, RomajiConverter};
