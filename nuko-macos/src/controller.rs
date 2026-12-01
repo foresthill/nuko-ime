@@ -1561,7 +1561,7 @@ impl NukoInputController {
             FKeyConversion::Hiragana | FKeyConversion::Katakana | FKeyConversion::HalfwidthKatakana
         );
         if kana_fkey {
-            let segmented_result = {
+            let result = {
                 let mut state = self.ivars().state.borrow_mut();
                 if let Some(seg) = state.segmented.as_mut() {
                     if let Some(reading) = seg.focused_segment().map(|s| s.reading.clone()) {
@@ -1574,20 +1574,31 @@ impl NukoInputController {
                                 unreachable!("kana_fkey はかな系のみ")
                             }
                         };
+                        // reading(かな) を学習キーに保ったまま focused 文節だけ差し替える。
                         seg.set_focused_surface(converted, reading);
                     }
                     let surface = seg.current_surface();
                     let (start, len) = seg.focused_surface_range_utf16();
-                    Some((surface, start, len))
+                    // ★ state.candidates を seg と同期する。do_commit は確定前に
+                    //   seg.select(state.candidates.selected_index()) で focused 文節の選択を
+                    //   上書きするため、ここで同期しないと「見えている表層と確定が食い違う」
+                    //   (2026-12-02 F9/F10 報告の bug 1。F6/F7/F8 も同じ desync を持っていた)。
+                    let list = Self::candidate_list_from_segment(seg, seg.focused);
+                    Some((surface, start, len, list))
                 } else {
                     None
                 }
             };
-            if let Some((surface, start, len)) = segmented_result {
-                // かな系 F キーを押したら英数サイクルはリセットする (flat 経路と同様)。
-                self.ivars().state.borrow_mut().fkey_alnum_stage = 0;
-                Self::hide_candidate_panel();
+            if let Some((surface, start, len, list)) = result {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.candidates = Some(list);
+                    // かな系 F キーを押したら英数サイクルはリセットする (flat 経路と同様)。
+                    state.fkey_alnum_stage = 0;
+                }
                 Self::set_marked_text_focused(client, &surface, start, len);
+                // パネルを閉じず、文字種変換結果を候補として見せる (ユーザー要望 2026-12-02)。
+                self.show_candidate_panel(client);
                 return;
             }
         }
@@ -1614,25 +1625,38 @@ impl NukoInputController {
                 let fullwidth = matches!(kind, FKeyConversion::FullwidthAlnum);
                 let stage = self.ivars().state.borrow().fkey_alnum_stage;
                 let converted = to_alnum_fkey(&seg_raw, fullwidth, stage);
-                // 次の連打で小文字→大文字→先頭大文字 を循環する (段階は focused 移動時に
-                // handle_segment_focus_shift が 0 へリセットする)。
-                self.ivars().state.borrow_mut().fkey_alnum_stage = (stage + 1) % 3;
-                let segmented_result = {
+                let result = {
                     let mut state = self.ivars().state.borrow_mut();
                     if let Some(seg) = state.segmented.as_mut() {
-                        // reading(学習キー) は生ローマ字にする。かな読みをキーにすると
-                        // 「し→shi」のような英数が頻度学習に混ざるため (flat 経路と同方針)。
-                        seg.set_focused_surface(converted, seg_raw);
+                        // ★ 学習キー(reading) は focused 文節の **かな** を使う。生ローマ字を
+                        //   キーにすると文節学習・再分割 (reading=かな 前提) が壊れ、確定後に
+                        //   「誰かのﾅﾏｴ が 1 文節化」「再変換で謎ローマ字」になる
+                        //   (2026-12-02 の bug 2/3)。表層だけ英数、読みはかなに揃える。
+                        let reading = seg
+                            .focused_segment()
+                            .map(|s| s.reading.clone())
+                            .unwrap_or_default();
+                        seg.set_focused_surface(converted, reading);
                         let surface = seg.current_surface();
                         let (start, len) = seg.focused_surface_range_utf16();
-                        Some((surface, start, len))
+                        // state.candidates を同期 (かな系と同じ理由。bug 1 対策)。
+                        let list = Self::candidate_list_from_segment(seg, seg.focused);
+                        Some((surface, start, len, list))
                     } else {
                         None
                     }
                 };
-                if let Some((surface, start, len)) = segmented_result {
-                    Self::hide_candidate_panel();
+                if let Some((surface, start, len, list)) = result {
+                    {
+                        let mut state = self.ivars().state.borrow_mut();
+                        state.candidates = Some(list);
+                        // 次の連打で小文字→大文字→先頭大文字 を循環する (段階は focused 移動時に
+                        // handle_segment_focus_shift が 0 へリセットする)。
+                        state.fkey_alnum_stage = (stage + 1) % 3;
+                    }
                     Self::set_marked_text_focused(client, &surface, start, len);
+                    // パネルを閉じず、英数変換結果を候補として見せる (ユーザー要望 2026-12-02)。
+                    self.show_candidate_panel(client);
                     return;
                 }
             }
