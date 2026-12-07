@@ -6,6 +6,14 @@
 
 ---
 
+## 🐛 バグ（最優先・実機報告）
+
+- [ ] **候補パネルの「表示」と「実際の確定」が食い違う（通常変換でも再発, 2026-12-08）**
+  - 実機報告: パネルで `されるので`(#1, 200110) が選択表示なのに、確定すると別物（`サレルノで`＝カタカナ）になる。
+  - 既知の同型: Fキー経路で `state.candidates` 同期漏れ → `do_commit` の `seg.select(state.candidates.selected_index())` が stale index で別候補を確定（PR #252 で F経路は修正済）。**今回は通常の segmented 変換で再発**＝別経路でも同じ coupling が残っている疑い。
+  - 方針: 推測で直さない。`/tmp/nuko-ime-debug.log`（`do_commit: text/cand_sel/segmented_selected`）で「選択 vs 確定」を実測 → 乖離箇所を特定。再現手順をユーザーに確認（Space で変換 → ←→ で候補移動 → Enter？ ライブ変換 #229 ON の影響？）。
+  - controller.rs / commit.rs = IMK境界 = **smoke必須・手動マージ**。
+
 ## ✅ 対応必要（優先・今回のリクエスト）
 
 - [ ] **#227 候補ウィンドウに操作ヒント（⇧⏎ 教える / ⌃⏎ 降格）を常時表示**
@@ -29,6 +37,15 @@
 - [ ] retype ×N（打ち直し回数）のビューア表示 v2（#211 の残）。
 - [ ] nn 曖昧語の**初回ランキング**（`真意` を初手で上位、#159 follow-up）。
 - [ ] `user.dict` 孤児の整理（IME が読むのは `user_dict.json` のみ。`nuko-cli/src/bin/dict.rs` の `user.dict` は未使用）。
+
+## 発信 / digital garden（後日・週次制限が緩い時に）
+
+- [ ] **エッセイ「数千のエッジケースを1件ずつ潰さない ― IME の長い尻尾をどの層で直すか」**
+  - 発端: `数日(すうじつ)` が `数字つ` に化ける実例（辞書に `すうじつ` エントリ無し＝語彙の穴。ランキングではなく **coverage** の件）。森岡さん「簡単なエッジケースがまだ、あと数千クリアしないと…厳しいかなと重い始めてる」。
+  - 芯: 1件ずつ静的辞書に足す道は**数千件あって終わらない**＝このプロジェクトが最初に"やらない"と決めた戦い方（[[nuko-ime-edgecase-strategy]] / docs/ARCHITECTURE §3.4）。**どのクラスをどの層で直すか**（規則/モデル/学習/AI の4層）に畳み直す。
+  - 3つの救い: ①語彙を一撃で底上げ＝Mozc 語彙ブレンド #226（rare Top-5 46%→90%・常用回帰0）を `nuko eval`（baseline Top-1 80.65%）で**数値で**測る＝「潰した感」でなく「何%」。②個人は user-dict/打ち直しで1操作・恒久1位。③ロングテールは dreaming。
+  - 出荷基準の畳み直し: 「全エッジケースを潰す」は原理的に不可（Google/ATOK も複合語初手は外す）→「よく使う語が1〜2操作で**定着**する」に。nuko の勝ち筋は"初手完璧"でなく"一度直せば二度と間違えない学習"。
+  - 置き場: Obsidian `Publish/Digital Garden/1_Seeds/Tech/` に `dg-publish: true`（後で note 転用）＝ memory [[nuko-ime-digital-garden-essays]] の方式。note 投稿は本人操作。
 
 ---
 
@@ -54,4 +71,4 @@
 
 ---
 
-_最終更新: 2026-11-22。Issue 番号は github.com/foresthill/nuko-ime。_
+_最終更新: 2026-12-07。Issue 番号は github.com/foresthill/nuko-ime。_
