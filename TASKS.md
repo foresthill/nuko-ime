@@ -6,13 +6,14 @@
 
 ---
 
-## 🐛 バグ（最優先・実機報告）
+## 🔍 調査決着（2026-12-08）
 
-- [ ] **候補パネルの「表示」と「実際の確定」が食い違う（通常変換でも再発, 2026-12-08）**
-  - 実機報告: パネルで `されるので`(#1, 200110) が選択表示なのに、確定すると別物（`サレルノで`＝カタカナ）になる。
-  - 既知の同型: Fキー経路で `state.candidates` 同期漏れ → `do_commit` の `seg.select(state.candidates.selected_index())` が stale index で別候補を確定（PR #252 で F経路は修正済）。**今回は通常の segmented 変換で再発**＝別経路でも同じ coupling が残っている疑い。
-  - 方針: 推測で直さない。`/tmp/nuko-ime-debug.log`（`do_commit: text/cand_sel/segmented_selected`）で「選択 vs 確定」を実測 → 乖離箇所を特定。再現手順をユーザーに確認（Space で変換 → ←→ で候補移動 → Enter？ ライブ変換 #229 ON の影響？）。
-  - controller.rs / commit.rs = IMK境界 = **smoke必須・手動マージ**。
+- [x] **「表示≠確定」(されるので表示→サレルノで確定) = nuko のロジックバグではない**
+  - `do_commit` に診断ログを仕込み実機採取 → **全 246 件の確定で commit_text と segmented 連結の不一致 0 件**＝確定ロジックは常に内部状態どおり正しい。
+  - CLI 実測: `されるので` は live も flat も 1 位が `されるので`（ランキング正常）。`サレルノで` はカタカナ疑似語（libakaza が Salerno と誤読）。
+  - 森岡さん確認: 発生は **Electron（Claude Code/VS Code/Slack）のみ**、ネイティブでは出ない → 既知の落とし穴 **#10**（Chromium が marked text 更新を画面に反映しないことがある）。`set_marked_text_focused` は既に PR #97 の明示 replacementRange 対策済だが Chromium は不安定。
+  - 対応: speculative な controller.rs 変更は入れない。診断ログは branch `fix/shown-not-committed-segmented`（local `e8d008a`, 未 push）に温存。詳細 [[nuko-ime-shown-not-committed]]。
+  - 将来（任意）: Electron の marked text 反映の深掘り（#10）。controller.rs=smoke必須・手動マージ。
 
 ## ✅ 対応必要（優先・今回のリクエスト）
 
@@ -27,8 +28,9 @@
 
 ## 対応必要（フォローアップ）
 
-- [ ] **#230 Mozc 語彙ブレンドのコスト補間（①b）** — blend 語の Top-1 率を上げる（#226 の続き）。
-- [ ] **#231 Golden Set 拡充 ＋ 精度 CI ゲート化** — coverage 用 rare 語セット＋Silver 自動生成＋Top-1 閾値ゲート。
+- [ ] **一般数詞→アラビア数字 生成器** — `百→100 / 千→1000`（`ひゃくえん→100円` 等）。PR #256 の助数詞アラビア形は 1-10+何 のみ。10 超の数は範囲外なので別途生成器が要る（[[nuko-ime-counter-arabic-forms]]）。
+- [ ] **#230 Mozc 語彙ブレンドのコスト補間（①b）** — blend 語の Top-1 率を上げる（#226 の続き）。同音異義ランキング（かんじ→漢字 vs 感じ）もここ。
+- [ ] **#231 Golden Set 拡充 ＋ 精度 CI ゲート化** — coverage 用 rare 語セット＋Silver 自動生成＋Top-1 閾値ゲート。**「数千の長い尻尾」を測るには 31 件→数百件の拡充が最優先の土台**（これが無いと逸話ベースになる）。
 - [ ] **#232 2位以降の低品質分割候補（任い/忍い/任異）の抑制** — モデル/ランキング層。`任意` の 1 位は正常、2 位以降が課題。
 - [ ] 学習モード選択の**永続化 UI**（#219/#220 の残。モード選択メニューは在るが `LearningStrength` 永続化が未）。
 - [ ] 手動スコア調整 UI（#228 と連動）。
@@ -60,8 +62,9 @@
 
 ---
 
-## ✅ 完了（今セッション 2026-11、マージ済み）
+## ✅ 完了（マージ済み）
 
+- [x] **#256 助数詞のアラビア数字形（1個/3本/10回…）を規則生成**（2026-12-08）— counter.rs が漢数字形しか出さなかった穴（すうじつ/いっこ系）を全数×全助数詞で塞ぐ。漢数字既定・学習で昇格（[[nuko-ime-counter-arabic-forms]]）。
 - [x] **#223 候補キュレーション** — 機械生成の疑似語（かな/カナ/半角）を実語の下へ（にんに→任意 のノイズ一掃）。
 - [x] **#225 変換精度ベンチ** — `nuko eval` で Top-1/MRR/Purity@5（Golden Set）。
 - [x] **#224 Mozc 統合の是非** — 比較検討ドキュメント。
@@ -71,4 +74,4 @@
 
 ---
 
-_最終更新: 2026-12-07。Issue 番号は github.com/foresthill/nuko-ime。_
+_最終更新: 2026-12-08。Issue 番号は github.com/foresthill/nuko-ime。_
