@@ -19,31 +19,41 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 数: (漢数字, 基本読み, 促音読み, 促音を起こす行, は行変化)。
+/// 数: (漢数字, 基本読み, 促音読み, 促音を起こす行, は行変化, アラビア数字)。
 /// 促音読み `Some` のとき、`促音を起こす行` に該当する助数詞で数側が促音化する。
 /// は行変化 `'p'`=半濁音(ぱ)、`'b'`=濁音(ば)、`None`=変化なし。
+/// アラビア数字 `Some("1")` のとき、漢数字形に加えて **アラビア数字形** (1個/3本…) も
+/// 生成する。`None` (何) はアラビア形を持たない。
 type Num = (
     &'static str,
     &'static str,
     Option<&'static str>,
     &'static str,
     Option<char>,
+    Option<&'static str>,
 );
 
 /// 数の定義（1-10, 何、および 10 の別形 じっ）。
 const NUMBERS: &[Num] = &[
-    ("一", "いち", Some("いっ"), "HKST", Some('p')),
-    ("二", "に", None, "", None),
-    ("三", "さん", None, "", Some('b')),
-    ("四", "よん", None, "", None),
-    ("五", "ご", None, "", None),
-    ("六", "ろく", Some("ろっ"), "HK", Some('p')),
-    ("七", "なな", None, "", None),
-    ("八", "はち", Some("はっ"), "HKST", Some('p')),
-    ("九", "きゅう", None, "", None),
-    ("十", "じゅう", Some("じゅっ"), "HKST", Some('p')),
-    ("何", "なん", None, "", Some('b')),
-    ("十", "じゅう", Some("じっ"), "HKST", Some('p')), // 口語別形 じっぽん/じっかい
+    ("一", "いち", Some("いっ"), "HKST", Some('p'), Some("1")),
+    ("二", "に", None, "", None, Some("2")),
+    ("三", "さん", None, "", Some('b'), Some("3")),
+    ("四", "よん", None, "", None, Some("4")),
+    ("五", "ご", None, "", None, Some("5")),
+    ("六", "ろく", Some("ろっ"), "HK", Some('p'), Some("6")),
+    ("七", "なな", None, "", None, Some("7")),
+    ("八", "はち", Some("はっ"), "HKST", Some('p'), Some("8")),
+    ("九", "きゅう", None, "", None, Some("9")),
+    (
+        "十",
+        "じゅう",
+        Some("じゅっ"),
+        "HKST",
+        Some('p'),
+        Some("10"),
+    ),
+    ("何", "なん", None, "", Some('b'), None),
+    ("十", "じゅう", Some("じっ"), "HKST", Some('p'), Some("10")), // 口語別形 じっぽん/じっかい
 ];
 
 /// 助数詞: (漢字, 基本読み, 行)。行 = H(は行)/K(か行)/S(さ行)/N(無変化)。
@@ -114,19 +124,44 @@ fn counter_yomi(cyomi: &str, row: char, use_sokuon: bool, h_mode: Option<char>) 
     }
 }
 
-/// `(表層, 読み)` を規則から生成する（重複排除・読み昇順）。
-fn generate() -> Vec<(String, String)> {
-    let mut set: BTreeSet<(String, String)> = BTreeSet::new();
-    for &(kanji_num, base, sokuon, rows, h_mode) in NUMBERS {
+/// 1 行分の生成結果: 読み・漢数字表層・アラビア数字表層 (無い数=何 は `None`)。
+type GenRow = (String, String, Option<String>);
+
+/// 各 (数 × 助数詞) の `(読み, 漢数字表層, アラビア表層)` を規則から生成する
+/// （重複排除・読み昇順）。漢数字とアラビアの**順序付け**は呼び出し側 `counter_entries`
+/// が担う（漢数字が既定、アラビアは学習で昇格する方針 #215 と同型）。
+fn generate_rows() -> Vec<GenRow> {
+    let mut set: BTreeSet<GenRow> = BTreeSet::new();
+    for &(kanji_num, base, sokuon, rows, h_mode, arabic) in NUMBERS {
         for &(ckanji, cyomi, row) in COUNTERS {
             let use_sokuon = rows.contains(row) && sokuon.is_some();
             let num_yomi = if use_sokuon { sokuon.unwrap() } else { base };
             let cy = counter_yomi(cyomi, row, use_sokuon, h_mode);
             let yomi = format!("{num_yomi}{cy}");
-            let surface = format!("{kanji_num}{ckanji}");
-            if surface != yomi {
-                set.insert((surface, yomi));
+            let kanji_surface = format!("{kanji_num}{ckanji}");
+            // 恒等 (表層==読み) は候補にしない。アラビアは数字始まりなので常に読みと異なる。
+            let kanji = (kanji_surface != yomi).then_some(kanji_surface);
+            let arabic_surface = arabic.map(|a| format!("{a}{ckanji}"));
+            if let Some(k) = kanji {
+                set.insert((yomi.clone(), k, arabic_surface));
+            } else if let Some(a) = arabic_surface {
+                // 稀: 漢数字表層が読みと一致する場合でもアラビア形は出す。
+                set.insert((yomi, String::new(), Some(a)));
             }
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// `(漢数字表層, 読み)` を規則から生成する（重複排除・読み昇順）。
+/// アラビア形を含まない漢数字のみの列。生成の決定論・恒等除外・網羅件数を固定する
+/// テスト専用（本番経路は `counter_entries` が `generate_rows` を直接使う）。
+#[cfg(test)]
+fn generate() -> Vec<(String, String)> {
+    let mut set: BTreeSet<(String, String)> = BTreeSet::new();
+    for (yomi, kanji, _arabic) in generate_rows() {
+        if !kanji.is_empty() {
+            set.insert((kanji, yomi));
         }
     }
     set.into_iter().collect()
@@ -136,11 +171,25 @@ fn generate() -> Vec<(String, String)> {
 ///
 /// 同じ読みに複数表層が付くことがある（例: じゅっぽん/じっぽん は別読みだが
 /// 十本 を指す）ので、読みごとにまとめて返す。
+///
+/// **順序**: 各読みで **漢数字形を先に、アラビア数字形を後に** 積む。これにより
+/// `一個` が既定（上位）、`1個` は候補として出るが下位 → ユーザーが選べば Layer0/王冠
+/// 学習が次回から昇格する（日付形式選好 #215 と同じ「規則で網羅・学習で選好」設計。
+/// 既存ユーザーの既定順位は不変＝回帰なし）。
 #[must_use]
 pub fn counter_entries() -> Vec<(String, Vec<(String, &'static str)>)> {
     let mut map: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
-    for (surface, yomi) in generate() {
-        map.entry(yomi).or_default().push((surface, "名詞"));
+    // 1st pass: 漢数字形 (既定・上位)。
+    for (yomi, kanji, _arabic) in generate_rows() {
+        if !kanji.is_empty() {
+            map.entry(yomi).or_default().push((kanji, "名詞"));
+        }
+    }
+    // 2nd pass: アラビア数字形 (下位・学習で昇格)。
+    for (yomi, _kanji, arabic) in generate_rows() {
+        if let Some(a) = arabic {
+            map.entry(yomi).or_default().push((a, "名詞"));
+        }
     }
     map.into_iter().collect()
 }
@@ -239,6 +288,7 @@ mod tests {
     #[test]
     fn generation_is_deterministic() {
         assert_eq!(generate(), generate());
+        assert_eq!(counter_entries(), counter_entries());
         // 一定数以上を生成する（本/杯/… × 数 × 音便）。
         assert!(generate().len() > 150, "十分な網羅: {}", generate().len());
     }
@@ -247,5 +297,51 @@ mod tests {
     #[test]
     fn no_identity_entries() {
         assert!(generate().iter().all(|(s, y)| s != y));
+    }
+
+    /// ★ アラビア数字形も生成される（1個/3本/10回/1円…）。すうじつ/いっこ の件の
+    ///    「アラビア形が圏外」= 生成の穴 を塞ぐ規則クラスの修正。
+    #[test]
+    fn arabic_forms_are_generated() {
+        assert!(lookup("いっこ").contains(&"1個".to_string()), "1個=いっこ");
+        assert!(
+            lookup("さんぼん").contains(&"3本".to_string()),
+            "3本=さんぼん"
+        );
+        assert!(
+            lookup("じゅっかい").contains(&"10回".to_string()),
+            "10回=じゅっかい"
+        );
+        assert!(
+            lookup("じっかい").contains(&"10回".to_string()),
+            "10回=じっかい(別形)"
+        );
+        assert!(
+            lookup("いっぱい").contains(&"1杯".to_string()),
+            "1杯=いっぱい"
+        );
+        // 何 (なん) は数でないのでアラビア形を持たない。
+        assert!(
+            !lookup("なんぼん")
+                .iter()
+                .any(|s| s.starts_with(|c: char| c.is_ascii_digit())),
+            "何本 にアラビア形は無い: {:?}",
+            lookup("なんぼん")
+        );
+    }
+
+    /// ★ 漢数字が既定（上位）、アラビアは下位。学習で昇格する方針 (#215 と同型)。
+    ///    回帰防止: 既存ユーザーの既定順位 (一個 が 1個 より上) を固定する。
+    #[test]
+    fn kanji_ranks_before_arabic() {
+        let surfaces = lookup("いっこ"); // 既定順 (counter_entries の積み順)
+        let kanji_pos = surfaces.iter().position(|s| s == "一個");
+        let arabic_pos = surfaces.iter().position(|s| s == "1個");
+        assert!(kanji_pos.is_some(), "一個 がある: {surfaces:?}");
+        assert!(arabic_pos.is_some(), "1個 がある: {surfaces:?}");
+        assert!(
+            kanji_pos < arabic_pos,
+            "漢数字 一個 はアラビア 1個 より前: {surfaces:?}"
+        );
     }
 }
