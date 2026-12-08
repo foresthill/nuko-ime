@@ -822,6 +822,18 @@ static READING_TO_SURFACE: Lazy<HashMap<String, Vec<(String, String)>>> = Lazy::
         map.entry(reading).or_default().extend(surface_list);
     }
 
+    // 一般数詞（10 超）のアラビア形 (ひゃく→100 / せん→1000 / ひゃくえん→100円) を
+    // **規則から生成**して流し込む (別モジュール numeral.rs)。counter.rs の 1-10+何 の穴
+    // (10 超の数) を塞ぐ。アラビアのみ低スコアで到達可能にし、漢数字は libakaza 既定に委ねる
+    // (漢数字が既定・アラビアは学習で昇格、#256 と同型)。
+    for (reading, surfaces) in super::numeral::numeral_entries() {
+        let surface_list: Vec<(String, String)> = surfaces
+            .into_iter()
+            .map(|(s, pos)| (s, pos.to_string()))
+            .collect();
+        map.entry(reading).or_default().extend(surface_list);
+    }
+
     map
 });
 
