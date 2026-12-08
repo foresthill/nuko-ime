@@ -30,7 +30,9 @@
 
 - [x] **一般数詞→アラビア数字 生成器**（PR #260, 2026-12-08）— `百→100 / せん→1000 / ひゃくえん→100円`。`dictionary/numeral.rs` が 1-99 / 百の位 / 千の位 / 万 ＋無変化助数詞を規則生成。到達可能にするだけ・漢数字既定・学習で昇格（#256 と同型、回帰ゼロ）。follow-up: は/か/さ行の複合数音便（じゅういっぽん）、101-9999 の非ラウンド数（2023）、アラビア深さの preference 調整（[[nuko-ime-counter-arabic-forms]]）。
 - [x] **Mozc 語彙ブレンドの before/after 実測＋実機配置**（2026-12-09）— coverage セットで **Top-5 61.67%→99.00%（+37.3）/ ranking Golden 回帰ゼロ** を実測（claudedocs/2026-12-08-coverage-eval-set.md）。既存ブレンド辞書(60.8MB)を実機モデルに配置済（**反映は NukoIME 再起動が要る**・rollback backup は scratchpad）。⚠️ coverage Top-1 95% は循環（セット=Mozc 由来 ∧ ブレンド=Mozc）で過大評価。信頼できるのは Top-5 到達率。
-- [ ] **#230 Mozc 語彙ブレンドのコスト補間（①b）** — blend 語の Top-1 率を上げる。同音異義ランキング（かんじ→漢字 vs 感じ）もここ。**先に「同音異義を含む coverage セット」が要る**（今の unique-reading セットでは Top-1 ランキング効果を測れない＝engine を触る前に数値化できない）。engine.rs=両経路の罠(#178/#184)+全ユーザー影響=リスク高。
+- [ ] **#230 Mozc 語彙ブレンドのコスト補間（①b）** — blend 語の Top-1 率を上げる。engine.rs=両経路の罠(#178/#184)+全ユーザー影響=リスク高。
+  - [x] **同音異義ランキングの計器 `eval/homophone.tsv`（19件・トラッカー）**（2026-12-09）。baseline **Top-1 78.95%（15/19）/ Top-5 100%**＝4件の MISS（する方/対象/意志/境界）は全て上位5に居る＝**coverage でなく純粋な順位問題**。これが #230 の before/after 計器。ラベルは [owner]森岡さん確認 / [struct]文法一意 / [draft]見立て の3層に明示（推測を正解に化けさせない＝#247）。**ゲートにしない**（裸読みの同音異義は文脈依存で普遍 Top-1 が決まらない→個人既定は #228 文脈学習が担当）。
+  - [ ] コスト補間で struct/owner の 4 MISS を #1 へ（engine 両経路・回帰ゼロ厳守）。かんじ→感じ は現状 PASS（森岡さん=感じ派、漢字へ force しない）。
 - [ ] **#231 Golden Set 拡充 ＋ 精度 CI ゲート化** — **「数千の長い尻尾」を測るには 31 件→数百件の拡充が最優先の土台**（これが無いと逸話ベースになる）。
   - [x] **coverage 用 rare 語セット**（`eval/coverage_mozc.tsv` 300 件＋決定的サンプラー `sample_coverage_set.py`）。Mozc 由来ラベルで再現可能。before (pre-blend) baseline = Top-5 61.67%。→ レバー③の計器（claudedocs/2026-12-08-coverage-eval-set.md）。
   - [ ] **ranking Golden (`golden.tsv`) の拡充**（常用語の順位品質）。ラベルは**森岡さん（母語話者）の確認**が要る＝LLM が大量生成して後追いレビュー、の構図を避ける（推測禁止）。
