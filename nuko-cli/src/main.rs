@@ -77,6 +77,11 @@ enum Commands {
         /// 文完全一致率 で評価する。convert_segmented を使うので `--features akaza` 必須。
         #[arg(long)]
         segment: bool,
+        /// 句 (複数文節) の文脈ランキングを測る。実機経路 (convert_segmented の連結 Top-1
+        /// = IME が最初に見せる表層) で採点する。既定の flat convert は文全体 k-best を返し
+        /// 句では実機と食い違うため、文脈ケースはこちらで測る。既定ファイル eval/context.tsv。
+        #[arg(long)]
+        phrase: bool,
     },
     /// ローマ字をかなに変換
     Romaji {
@@ -272,10 +277,14 @@ fn main() -> Result<()> {
             personal,
             show_misses,
             segment,
+            phrase,
         } => {
             if segment {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/golden_seg.tsv"));
                 cmd_eval_segment(&path, libakaza, personal, show_misses)
+            } else if phrase {
+                let path = file.unwrap_or_else(|| PathBuf::from("eval/context.tsv"));
+                cmd_eval_phrase(&path, libakaza, personal, show_misses)
             } else {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/golden.tsv"));
                 cmd_eval(&path, libakaza, personal, show_misses)
@@ -595,6 +604,113 @@ fn cmd_eval_segment(
 ) -> Result<()> {
     anyhow::bail!(
         "文節境界ベンチは libakaza の文節分割が必要です。`--features akaza` でビルドしてください"
+    )
+}
+
+/// 文脈 (句) ランキングベンチ: 実機経路 (`convert_segmented` の **連結 Top-1**) が期待表層に
+/// 一致するかを測る。
+///
+/// なぜ別モードか: 既定の `cmd_eval` は `engine.convert()` (flat) で採点するが、flat は
+/// **文全体 k-best Viterbi** の候補列を返す。一方 IME は `convert_segmented` を使い、各文節の
+/// 既定 (最良) 候補を連結したものを最初に見せる。句ではこの 2 つが食い違う
+/// (例 「していこう」: flat Top-1=して行こう / segmented 連結=して以降)。文脈ケースは
+/// 実機が見せる segmented 連結で測らないと「実機で直ったか」を測れない。
+///
+/// 集計は `nuko_core::eval` の純粋関数 (CI でテスト済み) を Top-1 のみ使う。句の Top-k は
+/// 文節ごとに選び直す実機 UX では一意に定まらないため出さない。ここは I/O と変換呼び出しだけ。
+#[cfg(feature = "akaza")]
+fn cmd_eval_phrase(
+    file: &Path,
+    use_libakaza: bool,
+    personal: bool,
+    show_misses: bool,
+) -> Result<()> {
+    use nuko_core::eval::{CaseResult, EvalSummary};
+
+    if !use_libakaza {
+        anyhow::bail!(
+            "文脈 (句) ベンチは実機の文節変換 (libakaza) を測るものです。`--libakaza` を付けてください\n\
+             (静的辞書のみでは convert_segmented が連結を返しません)"
+        );
+    }
+
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("文脈 Golden Set を読めません {}: {e}", file.display()))?;
+    let engine = build_convert_engine(use_libakaza, personal)?;
+    let context = nuko_core::conversion::ConversionContext::new();
+
+    let mut summary = EvalSummary::new();
+    let mut misses: Vec<CaseResult> = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((reading, expected)) = line.split_once('\t') else {
+            eprintln!("{} 区切り(TAB)が無い行をスキップ: {line}", "⚠".yellow());
+            continue;
+        };
+        let (reading, expected) = (reading.trim(), expected.trim());
+        // 実機経路: convert_segmented の各文節の既定(最良)候補を連結 = IME が最初に見せる表層。
+        // 区切りが取れない (1 文節) ときは flat convert の Top-1 で代替する。
+        let connected = match engine.convert_segmented(reading)? {
+            Some(seg) => seg.current_surface(),
+            None => engine
+                .convert(reading, &context)?
+                .iter()
+                .next()
+                .map_or_else(String::new, |c| c.surface.clone()),
+        };
+        let case = CaseResult::evaluate(reading, expected, &[connected]);
+        if !case.in_top(1) {
+            misses.push(case.clone());
+        }
+        summary.add(&case);
+    }
+
+    let personal_note = if personal { " + 個人学習" } else { "" };
+    println!("{}", "=== 文脈 (句) ランキングベンチ ===".cyan().bold());
+    println!("文脈 Golden Set: {} ({} 件)", file.display(), summary.total);
+    println!("バックエンド   : libakaza{personal_note}  (実機経路 convert_segmented の連結 Top-1)");
+    println!();
+    println!(
+        "  Top-1 (連結) : {:>6.2}%  ({}/{})  (IME が最初に見せる連結表層が期待と一致)",
+        summary.top1_rate() * 100.0,
+        summary.top1,
+        summary.total
+    );
+
+    if show_misses && !misses.is_empty() {
+        println!();
+        println!(
+            "{}",
+            format!("=== Top-1 を外した {} 件 ===", misses.len())
+                .yellow()
+                .bold()
+        );
+        for m in &misses {
+            println!(
+                "  {} → 期待 {}  実際 {}",
+                m.reading.dimmed(),
+                m.expected.white().bold(),
+                m.top.first().map_or("", String::as_str).yellow(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "akaza"))]
+fn cmd_eval_phrase(
+    _file: &Path,
+    _use_libakaza: bool,
+    _personal: bool,
+    _show_misses: bool,
+) -> Result<()> {
+    anyhow::bail!(
+        "文脈 (句) ベンチは libakaza の文節変換が必要です。`--features akaza` でビルドしてください"
     )
 }
 
