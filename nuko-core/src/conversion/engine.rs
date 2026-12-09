@@ -497,7 +497,17 @@ pub fn apply_segment_frequency(
         // 上に残る (階層: 教える/訂正/手動 > 文脈 > 素の Layer0 > libakaza)。
         if let Some(prev) = prev_surface.as_deref() {
             if !context_freq.is_empty() {
-                if let Some((surf, _count)) = context_freq.best_surface(&seg_reading, prev) {
+                // exact-prev 完全一致を最優先。無ければ「て形」クラスへフォールバック (#228 ②)。
+                // して で学んだ選好が やって/進めて… にも転移する。exact を先に引くので既存の
+                // 完全一致挙動は不変 (回帰なし)。読みは完全一致のまま (#106 の轍は踏まない)。
+                let ctx_hit = context_freq.best_surface(&seg_reading, prev).or_else(|| {
+                    if crate::learning::context::is_te_form_context(prev) {
+                        context_freq.best_surface_te_form(&seg_reading)
+                    } else {
+                        None
+                    }
+                });
+                if let Some((surf, _count)) = ctx_hit {
                     let surf = surf.to_string();
                     let max_other = seg
                         .candidates
