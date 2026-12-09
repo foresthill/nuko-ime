@@ -26,6 +26,16 @@ use std::time::SystemTime;
 /// 文脈一致候補を持ち上げるときの余裕 (同点負けを防ぐ)。王冠の `OVERTAKE_MARGIN` と同じ値。
 pub const CONTEXT_MATCH_MARGIN: i32 = 100;
 
+/// `prev` 文節が「て形」文脈か (〜て / 〜で で終わる活用形。して/やって/進めて/読んで…)。
+///
+/// 補助動詞「〜ていく」などの**クラス汎化** (#228 ②) に使う。`best_surface_te_form` の
+/// フォールバック判定と、apply 側が「て形の後か」を見るのに共用する (単一の真実源)。
+/// 1 文字 (助詞 て/で 単体など) は誤爆を避けて除外する。
+#[must_use]
+pub fn is_te_form_context(prev: &str) -> bool {
+    prev.chars().count() >= 2 && (prev.ends_with('て') || prev.ends_with('で'))
+}
+
 fn current_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -134,6 +144,25 @@ impl ContextFrequencyStore {
             .map(|e| (e.surface.as_str(), e.count))
     }
 
+    /// 「て形」文脈クラスのフォールバック (#228 ②, 2026-12-09)。
+    ///
+    /// `prev` の**完全一致**が無いとき、**て形の prev で学んだ**同じ読みの選好を転移する。
+    /// 補助動詞「〜ていく」のように、して/やって/進めて… どの て形の後でも同じ選好になる語で、
+    /// 「毎回 prev ごとに教え直し」を解消する。て形 prev を持つ entries のうち count 最大の表層
+    /// を返す。**exact-prev より弱い** (呼び出し側が exact を先に引き、無いときだけここを使う) ので
+    /// 既存の完全一致の挙動は不変＝回帰なし。
+    ///
+    /// ★汎化するのは **prev 文脈側だけ**。読みは完全一致のまま (`e.reading == reading`) で、
+    /// #106 の「接尾/分割への読み流用で常用語を壊す」over-generalization は踏まない。
+    #[must_use]
+    pub fn best_surface_te_form(&self, reading: &str) -> Option<(&str, u32)> {
+        self.entries
+            .iter()
+            .filter(|e| e.reading == reading && is_te_form_context(&e.prev))
+            .max_by_key(|e| e.count)
+            .map(|e| (e.surface.as_str(), e.count))
+    }
+
     /// 調整が 1 件も無いか (空なら apply 側は完全に無変化)。
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -204,6 +233,62 @@ mod tests {
         assert_eq!(surf, "しよう");
         assert_eq!(c, 2);
         assert!(s.best_surface("しよう", "別").is_none());
+    }
+
+    #[test]
+    fn te_form_context_detection() {
+        // 〜て / 〜で で終わる 2 文字以上 = て形。
+        assert!(is_te_form_context("して"));
+        assert!(is_te_form_context("やって"));
+        assert!(is_te_form_context("進めて"));
+        assert!(is_te_form_context("読んで"));
+        assert!(is_te_form_context("遊んで"));
+        // 1 文字 (助詞 て/で 単体) は誤爆回避で除外。
+        assert!(!is_te_form_context("て"));
+        assert!(!is_te_form_context("で"));
+        // て/で で終わらないものは非該当。
+        assert!(!is_te_form_context("どう"));
+        assert!(!is_te_form_context("私"));
+        assert!(!is_te_form_context(""));
+    }
+
+    #[test]
+    fn te_form_fallback_transfers_across_te_forms() {
+        // 「して」で いこう→いこう を 1 回学習。
+        let mut s = ContextFrequencyStore::new();
+        s.record("いこう", "いこう", "して");
+
+        // exact-prev=して は従来どおり効く。
+        assert_eq!(
+            s.best_surface("いこう", "して").map(|(x, _)| x),
+            Some("いこう")
+        );
+        // 別の て形 prev (やって/進めて) は exact が無い → クラスフォールバックで転移。
+        assert!(
+            s.best_surface("いこう", "やって").is_none(),
+            "exact は やって に無い"
+        );
+        assert_eq!(
+            s.best_surface_te_form("いこう").map(|(x, _)| x),
+            Some("いこう"),
+            "て形クラスで転移"
+        );
+        // て形でない読みには効かない。
+        assert!(s.best_surface_te_form("ほう").is_none());
+    }
+
+    #[test]
+    fn te_form_fallback_picks_highest_count() {
+        // て形クラス内で count 最大の表層を選ぶ。
+        let mut s = ContextFrequencyStore::new();
+        s.record("いこう", "行こう", "卒業して"); // 1 回
+        s.record("いこう", "いこう", "して");
+        s.record("いこう", "いこう", "やって"); // いこう は計 2 回
+        assert_eq!(
+            s.best_surface_te_form("いこう").map(|(x, _)| x),
+            Some("いこう"),
+            "count 最大 (いこう=2 > 行こう=1)"
+        );
     }
 
     #[test]
