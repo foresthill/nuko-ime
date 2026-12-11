@@ -332,7 +332,7 @@ pub fn command_for_keycode(
     }
     match key_code {
         // Return: 通常=確定 / Shift+=教える(絶対1位)。
-        // ⌃⏎=降格 は廃止 (2026-11 森岡さん: boost を外すだけで高 count だと大して下がらず
+        // ⌃⏎=降格 は廃止 (2026-11 メンテナ: boost を外すだけで高 count だと大して下がらず
         // 分かりにくい。下げは ⌥← か 点数指定で低い値に。王冠モデルの自動降格は温存)。
         // ⌃⏎ は通常確定として扱う (composing 中の ⌃⏎ は呼び出し側がここへ渡す)。
         0x24 => KeyAction::Command(if shift {
@@ -363,7 +363,7 @@ pub fn command_for_keycode(
         0x7D => KeyAction::Command(CommandAction::SelectNext), // Down
         // Up: Shift+↑ = スコア編集モード (ポイント直接指定 #228) / 無印 = 前候補。
         //
-        // ★ トリガーに Shift+↑ を選ぶ理由 (2026-11 森岡さん実機): `⌥↑`(縦矢印=会話切替) も
+        // ★ トリガーに Shift+↑ を選ぶ理由 (2026-11 メンテナ実機): `⌥↑`(縦矢印=会話切替) も
         // `⌥=`(ズーム等) も、Claude Desktop 等が **IME より先にアプリ accelerator として奪う**
         // ため IME に届かなかった。一方 矢印 / Shift+矢印 / Enter / Esc は「テキスト編集キー」で
         // アプリに奪われず IME に確実に届く (ユーザーが候補移動・Shift+←→ 伸縮を使えている事実)。

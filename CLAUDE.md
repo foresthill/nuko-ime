@@ -232,14 +232,14 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 ### ⭐ 変換品質は「潰した感」でなく `nuko eval` の数値で進める（精度 KPI・2026-12-08 合意）
 
 「数千のエッジケース」は**1件ずつ潰すのでなく、語彙/モデルを一撃で底上げして%で測る**のが正攻法。
-森岡さんと合意した**進め方の KPI**:
+メンテナと合意した**進め方の KPI**:
 
 - **指標**: `nuko eval --libakaza` の **Top-1 正解率**（＋MRR / Purity@5）。Golden Set [`eval/golden.tsv`](eval/golden.tsv) に対する回帰ゲート。baseline (2026-12-08) = **Top-1 80.65%**（[[nuko-ime-accuracy-bench]]）。
 - **本命レバー**: **語彙を一気に底上げ**（Mozc 語彙ブレンド #224/#225/#226、`model-pipeline`）。「数日」単体でなく同種の複合語を**まとめて**拾う。
   - ⚠️ **効果は要実測**。「ブレンドすれば必ず上がる」とは**断言しない**（推測禁止）。入れたら必ず `nuko eval` で before/after を数値で出す。
 - **進捗の見せ方**: 「潰した感」でなく「**何%上がったか**」。悪化ゼロ（既存 Golden を割らない）を守りながら積み上げる。
 - **土台（最優先）**: Golden Set は 31 件では長い尻尾を測れない。**#231 で数百件へ拡充**してからレバーを引く（でないと逸話ベースになる）。
-- **着手順（森岡さん指示 2026-12-08）**: ①#231 評価セット拡充 → ②一般数詞→アラビア生成器（`百→100`、`ひゃくえん→100円`。#256 は 1-10+何 のみ）→ ③#230 モデル層（同音異義 `かんじ→漢字`）。
+- **着手順（メンテナ指示 2026-12-08）**: ①#231 評価セット拡充 → ②一般数詞→アラビア生成器（`百→100`、`ひゃくえん→100円`。#256 は 1-10+何 のみ）→ ③#230 モデル層（同音異義 `かんじ→漢字`）。
 
 > 規則クラスの coverage 修正（例 #256 助数詞アラビア形）も、Golden に該当ケースを足して
 > 「悪化ゼロ＋該当%上昇」で効果を固定する。数値の主張はテスト/ベンチで裏付ける（[[nuko-ime-comment-code-drift]] と同じ思想）。
@@ -293,7 +293,7 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 
 ### 打ち直し訂正は「常時ON」で捉える（観察ログ opt-in と独立） (retype.json / PR #211)
 
-「誤変換を同じ読みで別の表層へ打ち直す」= 最も痛い瞬間＝最大の学習機会（森岡さん 2026-11-15）。**検知** `note_commit_detect_correction`（[state.rs](nuko-macos/src/state.rs)）は以前から常時動いていたが、**記録先が観察ログ（Layer 1, opt-in 既定 OFF）だけ**だったので、既定ユーザーでは打ち直しを丸ごと捨てていた（=「把捉されてない感」の正体）。
+「誤変換を同じ読みで別の表層へ打ち直す」= 最も痛い瞬間＝最大の学習機会（メンテナ 2026-11-15）。**検知** `note_commit_detect_correction`（[state.rs](nuko-macos/src/state.rs)）は以前から常時動いていたが、**記録先が観察ログ（Layer 1, opt-in 既定 OFF）だけ**だったので、既定ユーザーでは打ち直しを丸ごと捨てていた（=「把捉されてない感」の正体）。
 
 - **根治**: 常時ONの `RetypeStore`（`retype.json`、`phrase.rs` と同クラス＝ローカル・非共有）に `(読み, 誤, 正)` を溜める（[retype.rs](nuko-core/src/learning/retype.rs)）。`as_correction_events()`→既存 `extract_corrections`→`CorrectionStore` へ畳み込む。**新しい変換層は足さない**（flat `convert` / segmented `apply_segment_corrections` は既に CorrectionStore を消費。#178/#184 の両経路再配線トラップを回避）。
 - **降格は決定的**: `CORRECTION_BOOST=300_000 > Layer0 200_000`。実測（`--release` 実機モデル・temp HOME）: `いしみね` が baseline 石嶺→打ち直し後 **石峰 score=394825** で1位（石嶺 −1486 / 石峯 −5128）。これが残件③「打ち直し＝間違い降格の決定的機構」の解。
@@ -302,12 +302,12 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 
 ### 確定ブーストの暴走 → 「王冠モデル」で根治＋モード選択（既定が Strong→**Crown** に変更）
 
-追い越しブースト（単調増加）が `用`/`様` の交互確定で 500k〜800k まで膨張し、打ち直し訂正(300k)でも勝てない悪循環になっていた（森岡さん報告）。**「確定した候補が一気に1位へ来る」思想は保持し、値の暴走だけを断つ**のが王冠モデル。
+追い越しブースト（単調増加）が `用`/`様` の交互確定で 500k〜800k まで膨張し、打ち直し訂正(300k)でも勝てない悪循環になっていた（メンテナ報告）。**「確定した候補が一気に1位へ来る」思想は保持し、値の暴走だけを断つ**のが王冠モデル。
 
 - **既定 `LearningStrength` を `Strong`→`Crown` に変更**（`frequency.rs`）。`set_strength` は現状どこからも呼ばれず常に既定なので、実質「全ユーザーが Crown になる」= 暴走の根治。
 - **王冠** = 1つの読みにつき「最後に確定した1つ」だけが**上限付き**ブーストを持つ。確定時に他表層の boost は剥奪（0）。**非単調**だが順位は常に1位（「戻った!?」は起きない）／**訂正tier(`correction::CORRECTION_BOOST`)未満にクランプ**（打ち直し訂正は王冠より強い階層を保持。天井の値の真実源は correction.rs）。`convert` 不要で ratchet しない。
 - 実装: `FrequencyEntry::set_crown` / `LearningManager::apply_crown_boost`、`engine.commit` がモードで振り分け。end-to-end pin = `crown_commit_puts_last_committed_on_top_and_stays_bounded`。
-- **モードは4つから選べる**（Weak=頻度のみ / Crown=既定 / Strong=累積・集合知/従来 / Medium=中）。森岡さん「集合知として上がるパターンも選べると良い」。
+- **モードは4つから選べる**（Weak=頻度のみ / Crown=既定 / Strong=累積・集合知/従来 / Medium=中）。メンテナ「集合知として上がるパターンも選べると良い」。
 - **残（別PR）**: ①モード選択UI＋`LearningStrength`永続化 ②Shift+Enter=教える/Ctrl+Enter=降格（controller.rs＝**smoke必須**）③←→スコア増減（文節移動と衝突、文脈分離要）④手動スコア調整 ⑤全イベントログ化（**肥大注意**＝#152 prune踏襲）⑥平仮名ライブ変換。
 - 設計思想・ロードマップは [`docs/LEARNING_ARCHITECTURE.md`](docs/LEARNING_ARCHITECTURE.md)（§追い越しの暴走→王冠モデル）を正とする。
 
