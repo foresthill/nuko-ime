@@ -60,7 +60,7 @@
 
 - **①(b) コスト補間**（corpus-stats への Mozc 頻度合流 or `engine.rs` スコア補間）で、blend した
   rare 語の Top-1 率を上げる。効果はこのベンチで測る。
-- **Golden Set 拡充**（森岡さんの関心事）: 今回の測定で分かったとおり、**ranking 用 Golden だけだと
+- **Golden Set 拡充**（メンテナの関心事）: 今回の測定で分かったとおり、**ranking 用 Golden だけだと
   coverage 改善が見えない**。coverage 用の rare 語セット（固有名詞・専門語）を別途持つと B 系の効果を
   追跡できる。Silver Set 自動生成（Gemini C-1）も将来。
 - `MOZC_REF` は既定 `master`（再現性重視なら commit/tag 固定を推奨）。
