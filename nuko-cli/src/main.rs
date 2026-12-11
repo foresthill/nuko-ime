@@ -82,6 +82,11 @@ enum Commands {
         /// 句では実機と食い違うため、文脈ケースはこちらで測る。既定ファイル eval/context.tsv。
         #[arg(long)]
         phrase: bool,
+        /// タイポ許容の「天井」を測る (ⓐ)。各タイポ読みの編集距離1近傍 (削除+隣接入替) を
+        /// 変換し、期待表層が Top-1 に出る近傍が1つでもあれば recovery 成功とみなす。
+        /// フォールバック限定補正でどれだけ救えるかの数値。既定ファイル eval/typo.tsv。
+        #[arg(long)]
+        typo: bool,
     },
     /// ローマ字をかなに変換
     Romaji {
@@ -278,6 +283,7 @@ fn main() -> Result<()> {
             show_misses,
             segment,
             phrase,
+            typo,
         } => {
             if segment {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/golden_seg.tsv"));
@@ -285,6 +291,9 @@ fn main() -> Result<()> {
             } else if phrase {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/context.tsv"));
                 cmd_eval_phrase(&path, libakaza, personal, show_misses)
+            } else if typo {
+                let path = file.unwrap_or_else(|| PathBuf::from("eval/typo.tsv"));
+                cmd_eval_typo(&path, libakaza, personal, show_misses)
             } else {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/golden.tsv"));
                 cmd_eval(&path, libakaza, personal, show_misses)
@@ -712,6 +721,116 @@ fn cmd_eval_phrase(
     anyhow::bail!(
         "文脈 (句) ベンチは libakaza の文節変換が必要です。`--features akaza` でビルドしてください"
     )
+}
+
+/// タイポ許容の「天井」を測る (ⓐ, 2026-12-11)。各タイポ読みの編集距離1近傍 (削除+隣接入替)
+/// を変換し、期待表層が **いずれかの近傍の Top-1** に出れば recovery 成功。フォールバック限定
+/// 補正でどれだけ救えるかの数値を出す (設計 claudedocs/2026-12-11-typo-tolerance-design.md)。
+/// ここは I/O と変換呼び出しだけ。近傍生成は `nuko_core::input::edit1_neighbors` (CI テスト済)。
+#[cfg(feature = "akaza")]
+fn cmd_eval_typo(file: &Path, use_libakaza: bool, personal: bool, show_misses: bool) -> Result<()> {
+    use nuko_core::input::edit1_neighbors;
+
+    if !use_libakaza {
+        anyhow::bail!(
+            "タイポ許容ベンチは実機相当の変換 (libakaza) を測るものです。`--libakaza` を付けてください"
+        );
+    }
+
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("タイポ Golden Set を読めません {}: {e}", file.display()))?;
+    let engine = build_convert_engine(use_libakaza, personal)?;
+    let context = nuko_core::conversion::ConversionContext::new();
+
+    // flat convert の Top-1 表層を返す小ヘルパ。
+    let top1 = |reading: &str| -> Result<Option<String>> {
+        Ok(engine
+            .convert(reading, &context)?
+            .into_iter()
+            .next()
+            .map(|c| c.surface))
+    };
+
+    let mut total = 0usize;
+    let mut exact_ok = 0usize; // 完全一致でも期待が出る (補正不要)
+    let mut recovered = 0usize; // exact では出ないが近傍で救える
+    let mut missed: Vec<(String, String)> = Vec::new(); // (読み, 期待)
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((reading, expected)) = line.split_once('\t') else {
+            eprintln!("{} 区切り(TAB)が無い行をスキップ: {line}", "⚠".yellow());
+            continue;
+        };
+        let (reading, expected) = (reading.trim(), expected.trim());
+        total += 1;
+
+        if top1(reading)?.as_deref() == Some(expected) {
+            exact_ok += 1;
+            continue;
+        }
+        // フォールバック: 編集距離1近傍のどれかが Top-1 で期待を出すか。
+        let mut hit = false;
+        for nb in edit1_neighbors(reading) {
+            if top1(&nb)?.as_deref() == Some(expected) {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            recovered += 1;
+        } else {
+            missed.push((reading.to_string(), expected.to_string()));
+        }
+    }
+
+    let need = total - exact_ok; // 補正が要る件数
+    let recovery_rate = if need == 0 {
+        0.0
+    } else {
+        recovered as f64 / need as f64
+    };
+    let personal_note = if personal { " + 個人学習" } else { "" };
+    println!("{}", "=== タイポ許容ベンチ (ⓐ・天井) ===".cyan().bold());
+    println!("タイポ Golden Set: {} ({} 件)", file.display(), total);
+    println!("バックエンド     : libakaza{personal_note}  (近傍=削除+隣接入替・flat Top-1 判定)");
+    println!();
+    println!("  完全一致で既にOK : {exact_ok}/{total}  (補正不要・タイポでない/偶然一致)");
+    println!(
+        "  近傍で recovery  : {}/{}  ({:>6.2}%)  (exact 失敗のうち編集距離1で救えた割合)",
+        recovered,
+        need,
+        recovery_rate * 100.0
+    );
+    println!("  取りこぼし       : {}/{}", missed.len(), need);
+
+    if show_misses && !missed.is_empty() {
+        println!();
+        println!(
+            "{}",
+            format!("=== 近傍でも救えなかった {} 件 ===", missed.len())
+                .yellow()
+                .bold()
+        );
+        for (r, e) in &missed {
+            println!("  {} → 期待 {}", r.dimmed(), e.white().bold());
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "akaza"))]
+fn cmd_eval_typo(
+    _file: &Path,
+    _use_libakaza: bool,
+    _personal: bool,
+    _show_misses: bool,
+) -> Result<()> {
+    anyhow::bail!("タイポ許容ベンチは libakaza が必要です。`--features akaza` でビルドしてください")
 }
 
 /// `learning.json` を読み、`(読み, 表層) -> count` のマップにする (--explain 用)。
