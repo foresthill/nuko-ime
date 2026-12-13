@@ -647,6 +647,9 @@ pub struct ConversionEngine {
     context_freq_path: Option<PathBuf>,
     /// 旧字体モード。ON なら候補の旧字体版 (國/體/學…) を末尾に追加する。既定 OFF。
     kyujitai_mode: bool,
+    /// タイポ許容 (ⓐ)。ON なら最上位が疑似語の読みについて編集距離1の近傍で実語を探し、
+    /// 見つかれば 1 位へ昇格する。既定 OFF (= opt-in・完全無変化)。
+    typo_tolerance: bool,
 }
 
 impl ConversionEngine {
@@ -669,6 +672,7 @@ impl ConversionEngine {
             context_freq: ContextFrequencyStore::default(),
             context_freq_path: None,
             kyujitai_mode: false,
+            typo_tolerance: false,
         })
     }
 
@@ -709,6 +713,7 @@ impl ConversionEngine {
             context_freq: ContextFrequencyStore::default(),
             context_freq_path: None,
             kyujitai_mode: false,
+            typo_tolerance: false,
         })
     }
 
@@ -989,6 +994,17 @@ impl ConversionEngine {
         self.kyujitai_mode
     }
 
+    /// タイポ許容 (ⓐ) を設定する。ON なら最上位が疑似語の読みで近傍の実語を探す (既定 OFF)。
+    pub fn set_typo_tolerance(&mut self, on: bool) {
+        self.typo_tolerance = on;
+    }
+
+    /// タイポ許容が有効か。
+    #[must_use]
+    pub fn typo_tolerance(&self) -> bool {
+        self.typo_tolerance
+    }
+
     /// 文節の「切り方」を学習する(ユーザーが Shift で切り直して確定したとき)。
     ///
     /// `reading` 全体の切り方を `segments`(各文節の読み)で覚える。学習したら `true`。
@@ -1100,6 +1116,20 @@ impl ConversionEngine {
     /// # 戻り値
     /// 変換候補のリスト
     pub fn convert(&self, reading: &str, context: &ConversionContext) -> Result<CandidateList> {
+        self.convert_inner(reading, context, self.typo_tolerance)
+    }
+
+    /// [`Self::convert`] の本体 + ⓐ タイポ許容フォールバック。
+    ///
+    /// `allow_typo` が true のときだけ、最上位が疑似語 (かな/カナ/半角のみ＝実語ゼロ) の読みに
+    /// ついて編集距離1の近傍を変換し、**実語** を最上位に持つ近傍があれば 1 位へ昇格する。
+    /// 近傍変換は `allow_typo=false` で呼ぶので再帰しない。OFF (既定) なら完全に無変化。
+    fn convert_inner(
+        &self,
+        reading: &str,
+        context: &ConversionContext,
+        allow_typo: bool,
+    ) -> Result<CandidateList> {
         if reading.is_empty() {
             return Err(NukoError::InvalidInput("空の入力です".to_string()));
         }
@@ -1249,7 +1279,68 @@ impl ConversionEngine {
         // スコア順にソート
         candidates.sort_by_score();
 
+        // ⓐ タイポ許容 (opt-in・既定 OFF)。最上位が疑似語の読みだけ近傍で実語を探す。
+        // 実語が得られる近傍が無ければ無変化 = 意図した外来語カナ入力などは壊さない。
+        if allow_typo {
+            self.apply_typo_fallback(reading, context, &mut candidates);
+        }
+
         Ok(candidates)
+    }
+
+    /// ⓐ タイポ許容フォールバック。
+    ///
+    /// ソート済み `candidates` の最上位が疑似語なら、`reading` の編集距離1近傍をそれぞれ
+    /// 変換し、**実語** を最上位に持つ近傍のうち最良スコアのものを 1 位へ注入する。実語が
+    /// 得られる近傍が無ければ無変化 (= 意図した外来語カナ入力・ひらがな入力を壊さない)。
+    ///
+    /// 近傍変換は [`Self::convert_inner`] を `allow_typo=false` で呼ぶので再帰しない。
+    fn apply_typo_fallback(
+        &self,
+        reading: &str,
+        context: &ConversionContext,
+        candidates: &mut CandidateList,
+    ) {
+        // 最上位が既に実語なら誤りではない → 何もしない。候補が無くても何もしない。
+        match candidates.iter().next() {
+            Some(top) if !is_pseudo_word(&top.surface) => return,
+            None => return,
+            _ => {}
+        }
+        // 近傍読みを変換し、実語を最上位に持つ近傍から最良スコアの実語を拾う。
+        let mut best: Option<Candidate> = None;
+        for nb in crate::input::edit1_neighbors(reading) {
+            let Ok(list) = self.convert_inner(&nb, context, false) else {
+                continue;
+            };
+            let Some(top) = list.into_iter().next() else {
+                continue;
+            };
+            if is_pseudo_word(&top.surface) {
+                continue;
+            }
+            let better = match &best {
+                Some(b) => top.score > b.score,
+                None => true,
+            };
+            if better {
+                best = Some(top);
+            }
+        }
+        let Some(mut rec) = best else { return };
+        // 学習キーは **入力読み** に付け替える (選び直せば次回は入力読みで引ける。#159/#160 と同型)。
+        rec.reading = reading.to_string();
+        // 既存の最上位 (疑似語) の 1 つ上に出す。他候補は壊さず相対的に持ち上げるだけ。
+        let top_score = candidates.iter().next().map_or(0, |c| c.score);
+        rec.score = top_score.saturating_add(1);
+        let existing = candidates.iter().position(|c| c.surface == rec.surface);
+        if let Some(idx) = existing {
+            let slot = &mut candidates.all_mut()[idx];
+            slot.score = slot.score.max(rec.score);
+        } else {
+            candidates.push(rec);
+        }
+        candidates.sort_by_score();
     }
 
     /// 文節別の変換結果を返す (libakaza バックエンド有効時のみ)
@@ -3185,6 +3276,64 @@ mod tests {
         );
         // 新字体 国語 (単語登録) は依然 1 位 (旧字体に押し下げられない)。
         assert_eq!(on.iter().next().unwrap().surface, "国語");
+    }
+
+    /// ★ タイポ許容 (ⓐ) は既定 OFF で、setter で切り替えられる (配線確認)。
+    #[test]
+    fn typo_tolerance_defaults_off_and_toggles() {
+        let mut engine = ConversionEngine::new().unwrap();
+        assert!(!engine.typo_tolerance(), "既定は OFF");
+        engine.set_typo_tolerance(true);
+        assert!(engine.typo_tolerance(), "ON に切り替わる");
+        engine.set_typo_tolerance(false);
+        assert!(!engine.typo_tolerance(), "OFF に戻せる");
+    }
+
+    /// ★ タイポ許容: 最上位が **疑似語** の読みは、編集距離1近傍で実語に回復し 1 位になる。
+    /// 打ち順ミス「がこっう」(がっこう の入替) → OFF は疑似語「がこっう」、ON は近傍
+    /// 「がっこう」経由で「学校」。学習キーは入力読み (がこっう) に付け替わる (#159/#160 と同型)。
+    ///
+    /// ⚠️ 既知の限界 (2026-12-13 実測): このゲートは「最上位が疑似語」のときだけ発火する。
+    /// 二重打ち「べんきょうう」等は libakaza が `勉強う` (漢字+余りかな) の **部分変換** を
+    /// 返し、疑似語でないため発火しない。typo.tsv 13 件の統合リカバリは 2/13。部分変換を
+    /// 捕まえる発火条件 (#232 系のジャンク検出) が本命の follow-up。
+    ///
+    /// 実行: `cargo test -p nuko-core --release --features akaza typo_fallback -- --ignored --nocapture`
+    #[cfg(feature = "akaza")]
+    #[test]
+    #[ignore = "実機モデルが要る"]
+    fn typo_fallback_recovers_real_word_with_libakaza() {
+        let home = std::env::var("HOME").expect("HOME");
+        let model = format!("{home}/Library/Application Support/nuko-ime/akaza-model");
+        let mut engine = ConversionEngine::with_libakaza(&model).unwrap();
+        if !engine.has_libakaza() {
+            eprintln!("モデル未配置のためスキップ: {model}");
+            return;
+        }
+        let ctx = ConversionContext::new();
+
+        // OFF (既定): 打ち順ミス読みは実語に解決しない = 最上位は疑似語 (かな/カナ)。
+        let off = engine.convert("がこっう", &ctx).unwrap();
+        let off_top = off.iter().next().expect("候補がある").surface.clone();
+        assert!(
+            is_pseudo_word(&off_top),
+            "OFF ではタイポ読みの最上位は疑似語のまま (実測 top={off_top})"
+        );
+
+        // ON: 近傍「がっこう」経由で実語「学校」に回復し 1 位になる。
+        engine.set_typo_tolerance(true);
+        let on = engine.convert("がこっう", &ctx).unwrap();
+        let on_top = on.iter().next().expect("候補がある");
+        assert!(
+            !is_pseudo_word(&on_top.surface),
+            "ON で実語に回復 (top={})",
+            on_top.surface
+        );
+        assert_eq!(on_top.surface, "学校", "近傍回復で 学校 が 1 位");
+        assert_eq!(
+            on_top.reading, "がこっう",
+            "★ 回復候補の学習キーは入力読み (選び直せば次回も引ける)"
+        );
     }
 
     /// Layer 2: 訂正選好の bias で候補順が変わり、選好を外せば元に戻る (非破壊)。
