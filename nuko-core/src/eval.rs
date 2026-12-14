@@ -333,6 +333,149 @@ impl SegEvalSummary {
     }
 }
 
+// ============================================================================
+// 低品質分割 (low-quality split) の混入 (#232)
+// ============================================================================
+//
+// libakaza が返す「完全語＋余り 1 かな」のジャンク分割 (にんい→人い, べんきょう→勉強う) が
+// 上位に混ざる率を測る。表層 Golden (expected が上位に来るか) とは **逆向き** の計器＝
+// 「この表層は上位に来てはいけない」を数値化する。低いほど良い (= 混入率)。
+//
+// ラベルは負の主張 (「これはゴミ分割だ」)。正解の推測はしない。`clean` を添えた行では
+// 「ゴミが正解語より上に出た」(= #232 の実害そのもの) も測るが、その `clean` は
+// **確認済み golden の語に限る** (#247: Claude が推測した正解を金ラベルにしない)。
+//
+// 注意: 「漢字＋末尾かな」でも 食べる/考える は正当な送り仮名で**ゴミではない**。
+// 本計器はゴミと観測された表層だけを列挙する。正当な送り仮名を巻き込まないのは
+// 抑制ロジック側 (案2/案3) の責務で、その回帰はランキング Golden が守る。
+
+/// 低品質分割 1 件分の評価結果。
+#[derive(Debug, Clone)]
+pub struct LowQualityCaseResult {
+    /// 入力の読み (ひらがな)。
+    pub reading: String,
+    /// 上位に来てはいけないジャンク表層。
+    pub junk: String,
+    /// その読みの正解語 (確認済み golden 由来)。無指定なら above-clean は測らない。
+    pub clean: Option<String>,
+    /// junk の順位 (1-based)。候補に無ければ `None` (= 混入なし・良い)。
+    pub junk_rank: Option<usize>,
+    /// clean の順位 (clean 指定時のみ・1-based)。
+    pub clean_rank: Option<usize>,
+    /// 実際の上位候補 (miss 表示用、先頭数件)。
+    pub top: Vec<String>,
+}
+
+impl LowQualityCaseResult {
+    /// reading / junk / (任意) clean と候補表層列から 1 件を評価する。
+    #[must_use]
+    pub fn evaluate(reading: &str, junk: &str, clean: Option<&str>, surfaces: &[String]) -> Self {
+        Self {
+            reading: reading.to_string(),
+            junk: junk.to_string(),
+            clean: clean.map(ToString::to_string),
+            junk_rank: rank_of(surfaces, junk),
+            clean_rank: clean.and_then(|c| rank_of(surfaces, c)),
+            top: surfaces.iter().take(5).cloned().collect(),
+        }
+    }
+
+    /// junk が `n` 位以内に混ざっているか (= 悪い)。
+    #[must_use]
+    pub fn junk_in_top(&self, n: usize) -> bool {
+        matches!(self.junk_rank, Some(r) if r <= n)
+    }
+
+    /// junk が clean より上に出ているか (= #232 の実害)。
+    ///
+    /// clean 未指定、または junk が候補に無いときは `false` (実害なし/測定対象外)。
+    /// clean が圏外で junk だけ上位に居る場合は「ゴミが勝っている」= `true`。
+    #[must_use]
+    pub fn junk_above_clean(&self) -> bool {
+        match (self.junk_rank, self.clean.as_ref()) {
+            (Some(jr), Some(_)) => match self.clean_rank {
+                Some(cr) => jr < cr,
+                None => true,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// 低品質分割 Golden Set 全体の集計 (混入率・above-clean 率)。
+#[derive(Debug, Default, Clone)]
+pub struct LowQualitySummary {
+    /// 評価した総件数。
+    pub total: usize,
+    /// junk が 1 位に出た件数。
+    pub junk_top1: usize,
+    /// junk が 3 位以内に出た件数。
+    pub junk_top3: usize,
+    /// junk が 5 位以内に出た件数。
+    pub junk_top5: usize,
+    /// clean を指定した件数 (above-clean 率の分母)。
+    pub with_clean: usize,
+    /// junk が clean より上に出た件数。
+    pub junk_above_clean: usize,
+}
+
+impl LowQualitySummary {
+    /// 空の集計を作る。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 1 件の結果を取り込む。
+    pub fn add(&mut self, case: &LowQualityCaseResult) {
+        self.total += 1;
+        if case.junk_in_top(1) {
+            self.junk_top1 += 1;
+        }
+        if case.junk_in_top(3) {
+            self.junk_top3 += 1;
+        }
+        if case.junk_in_top(5) {
+            self.junk_top5 += 1;
+        }
+        if case.clean.is_some() {
+            self.with_clean += 1;
+            if case.junk_above_clean() {
+                self.junk_above_clean += 1;
+            }
+        }
+    }
+
+    fn ratio(n: usize, total: usize) -> f64 {
+        if total == 0 {
+            0.0
+        } else {
+            n as f64 / total as f64
+        }
+    }
+
+    /// junk 1 位混入率 (0.0〜1.0・低いほど良い)。
+    #[must_use]
+    pub fn junk_top1_rate(&self) -> f64 {
+        Self::ratio(self.junk_top1, self.total)
+    }
+    /// junk 3 位以内混入率 (0.0〜1.0・低いほど良い)。
+    #[must_use]
+    pub fn junk_top3_rate(&self) -> f64 {
+        Self::ratio(self.junk_top3, self.total)
+    }
+    /// junk 5 位以内混入率 (0.0〜1.0・低いほど良い)。
+    #[must_use]
+    pub fn junk_top5_rate(&self) -> f64 {
+        Self::ratio(self.junk_top5, self.total)
+    }
+    /// 「ゴミが正解語より上」率 (clean 指定件数が分母・0.0〜1.0・低いほど良い)。
+    #[must_use]
+    pub fn junk_above_clean_rate(&self) -> f64 {
+        Self::ratio(self.junk_above_clean, self.with_clean)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +540,83 @@ mod tests {
         assert_eq!(sum.top3, 2); // c1, c2
                                  // MRR = (1 + 0.5 + 0) / 3
         assert!((sum.mrr() - (1.5 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lowquality_junk_rank_and_in_top() {
+        // junk `人い` が 2 位に混入、clean `任意` が 1 位。
+        let s = surfaces(&["任意", "人い", "認否"]);
+        let c = LowQualityCaseResult::evaluate("にんい", "人い", Some("任意"), &s);
+        assert_eq!(c.junk_rank, Some(2));
+        assert_eq!(c.clean_rank, Some(1));
+        assert!(c.junk_in_top(3));
+        assert!(!c.junk_in_top(1));
+        // clean が上に居るので実害なし。
+        assert!(!c.junk_above_clean());
+    }
+
+    #[test]
+    fn lowquality_junk_above_clean_is_the_harm() {
+        // junk `勉強う` が 1 位、clean `勉強` が 2 位 = ゴミが正解語より上 (#232 の実害)。
+        let s = surfaces(&["勉強う", "勉強", "弁協"]);
+        let c = LowQualityCaseResult::evaluate("べんきょう", "勉強う", Some("勉強"), &s);
+        assert!(c.junk_above_clean());
+        assert!(c.junk_in_top(1));
+
+        // clean が圏外で junk だけ上位でも「ゴミが勝ち」= true。
+        let s2 = surfaces(&["勉強う", "弁協"]);
+        let c2 = LowQualityCaseResult::evaluate("べんきょう", "勉強う", Some("勉強"), &s2);
+        assert!(c2.junk_above_clean());
+
+        // junk が候補に無ければ実害なし (混入なし)。
+        let s3 = surfaces(&["勉強", "弁協"]);
+        let c3 = LowQualityCaseResult::evaluate("べんきょう", "勉強う", Some("勉強"), &s3);
+        assert_eq!(c3.junk_rank, None);
+        assert!(!c3.junk_above_clean());
+        assert!(!c3.junk_in_top(5));
+
+        // clean 未指定なら above-clean は測らない (false)。
+        let c4 =
+            LowQualityCaseResult::evaluate("べんきょう", "勉強う", None, &surfaces(&["勉強う"]));
+        assert!(!c4.junk_above_clean());
+    }
+
+    #[test]
+    fn lowquality_summary_rates() {
+        // 3 件: junk 1位(害)・junk 3位(clean上)・junk 混入なし。
+        let c1 = LowQualityCaseResult::evaluate(
+            "べんきょう",
+            "勉強う",
+            Some("勉強"),
+            &surfaces(&["勉強う", "勉強"]),
+        ); // junk 1位, above-clean
+        let c2 = LowQualityCaseResult::evaluate(
+            "にんい",
+            "人い",
+            Some("任意"),
+            &surfaces(&["任意", "認否", "人い"]),
+        ); // junk 3位, not above-clean
+        let c3 = LowQualityCaseResult::evaluate(
+            "がっこう",
+            "学校う",
+            Some("学校"),
+            &surfaces(&["学校", "楽校"]),
+        ); // junk 圏外
+
+        let mut sum = LowQualitySummary::new();
+        for c in [&c1, &c2, &c3] {
+            sum.add(c);
+        }
+        assert_eq!(sum.total, 3);
+        assert_eq!(sum.junk_top1, 1); // c1 のみ
+        assert_eq!(sum.junk_top3, 2); // c1, c2
+        assert_eq!(sum.junk_top5, 2); // c1, c2
+        assert_eq!(sum.with_clean, 3);
+        assert_eq!(sum.junk_above_clean, 1); // c1 のみ
+        assert!((sum.junk_top1_rate() - 1.0 / 3.0).abs() < 1e-9);
+        assert!((sum.junk_above_clean_rate() - 1.0 / 3.0).abs() < 1e-9);
+        // 空集計の率は 0 (0 除算しない)。
+        assert!((LowQualitySummary::new().junk_above_clean_rate() - 0.0).abs() < 1e-9);
     }
 
     #[test]
