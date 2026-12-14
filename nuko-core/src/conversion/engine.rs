@@ -1717,23 +1717,45 @@ impl ConversionEngine {
             return Ok(None);
         }
 
+        let focused = segmented.focused;
         let force = if extend_right {
-            crate::conversion::extend_clause::extend_right(&readings, segmented.focused)
+            crate::conversion::extend_clause::extend_right(&readings, focused)
         } else {
-            crate::conversion::extend_clause::extend_left(&readings, segmented.focused)
+            crate::conversion::extend_clause::extend_left(&readings, focused)
         };
         if force.is_empty() {
             return Ok(None);
         }
 
         let full_reading = readings.concat();
-        let mut new_seg = backend.convert_segmented_forced(&full_reading, &force)?;
+
+        // 文節スナップ再フロー (メンテナ要望 2026-12-14): focused を伸縮したら、**左＋focused は
+        // 強制境界で固定 (= 自分で調整した所はぶらさない)**、**focused より右は libakaza に自由
+        // 再分割させて「カチッと嵌める」**。従来は全境界を force していたので右側も凍結され、
+        // 「他の文節が嵌らない」状態だった。分割点は split_for_reflow (純粋関数) が計算する。
+        //
+        // ※現状の文節構成を左→右に調整する流れ (左が確定済み・右が未調整) を想定した v1。
+        //   右側を手で調整した後に左へ戻ると右の調整は再フローで流れる (= 全境界のピン追跡は v2)。
+        let (pin_ranges, suffix_start) =
+            crate::conversion::extend_clause::split_for_reflow(&force, focused);
+
+        // 前半 (左＋focused): ピン範囲で強制分割。
+        let prefix_reading = &full_reading[..suffix_start];
+        let mut new_seg = backend.convert_segmented_forced(prefix_reading, &pin_ranges)?;
+
+        // 後半 (focused の右端より右): 自由再分割して連結。空なら再フロー無し。
+        if suffix_start < full_reading.len() {
+            let suffix_reading = &full_reading[suffix_start..];
+            let suffix_seg = backend.convert_segmented(suffix_reading)?;
+            new_seg.segments.extend(suffix_seg.segments);
+        }
         if new_seg.is_empty() {
             return Ok(None);
         }
 
-        // フォーカス位置を維持 (文節数が減るケースがあるのでクランプ)
-        let new_focus = segmented.focused.min(new_seg.segments.len() - 1);
+        // フォーカス位置を維持 (文節数が変わるケースがあるのでクランプ)。focused は左＋focused の
+        // ピン側にあるので、再フローで後半の文節数が変わっても focused の index はずれない。
+        let new_focus = focused.min(new_seg.segments.len() - 1);
         new_seg.focus(new_focus);
         Ok(Some(new_seg))
     }

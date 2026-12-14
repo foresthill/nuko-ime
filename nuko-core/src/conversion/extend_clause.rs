@@ -140,6 +140,33 @@ pub fn extend_left(readings: &[&str], focused: usize) -> Vec<Range<usize>> {
     ranges
 }
 
+/// 文節伸縮後の「確定済み (ピン) 前半」と「再フロー対象の後半読み開始位置」を返す。
+///
+/// 「文節スナップ再フロー」(メンテナ要望 2026-12-14): 文節を 1 つ手で伸縮したら、**それより
+/// 右の (まだ手を付けていない) 区間**を libakaza に最適再分割させて「カチッと嵌める」。ただし
+/// **自分で調整した所 (= focused とその左) は崩さない**。本関数はその分割点を計算する純粋関数。
+///
+/// - `force` = [`extend_right`] / [`extend_left`] が返した全範囲 (全読みを覆う)。
+/// - `focused` = フォーカス中の文節 index。
+///
+/// 返り値 `(pin_ranges, suffix_start)`:
+/// - `pin_ranges` = `force[0..=focused]` (= 左＋focused を強制境界で固定＝ピン)。
+/// - `suffix_start` = focused の右端バイト offset (= ここから右を自由再分割)。
+///
+/// focused が末尾文節なら `suffix_start` は全読み長に等しく、後半は空＝再フロー無し (現状維持)。
+/// 左端は決して動かさない (CLAUDE.md 文節伸縮の仕様) ＝ focused の左端 (`pin_ranges[focused].start`)
+/// は不変なので、本分割はその仕様と両立する。
+#[must_use]
+pub fn split_for_reflow(force: &[Range<usize>], focused: usize) -> (Vec<Range<usize>>, usize) {
+    if force.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let f = focused.min(force.len() - 1);
+    let pin_ranges: Vec<Range<usize>> = force[..=f].to_vec();
+    let suffix_start = force[f].end;
+    (pin_ranges, suffix_start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +301,51 @@ mod tests {
         // [わ][たし] focus=0 → 左が 1 文字なので現状維持
         let r = extend_left(&["わ", "たし"], 0);
         assert_eq!(sliced(&["わ", "たし"], &r), vec!["わ", "たし"]);
+    }
+
+    // -- split_for_reflow (文節スナップ再フローの分割点) --
+
+    #[test]
+    fn reflow_splits_at_focused_right_edge() {
+        // [わたし][の][なまえ] focus=0 を右伸長 → [わたしの][なまえ] (force)。
+        // 左+focused (= わたしの) をピン、残り (なまえ) を後半再フロー対象に。
+        let readings = ["わたし", "の", "なまえ"];
+        let force = extend_right(&readings, 0); // [わたしの][なまえ]
+        let (pin, suffix_start) = split_for_reflow(&force, 0);
+        // ピンは focused (index 0) までの 1 範囲 = わたしの。
+        assert_eq!(sliced(&readings, &pin), vec!["わたしの"]);
+        // 後半開始 = わたしの のバイト長。
+        assert_eq!(suffix_start, "わたしの".len());
+    }
+
+    #[test]
+    fn reflow_pins_left_and_focused_keeps_left_edge() {
+        // focus=1 のとき、左 (index0) と focused (index1) をピン、右を再フロー。
+        // focused の左端は不変 (= 右端だけ動かす仕様と両立)。
+        let readings = ["わたし", "なまえ", "です"];
+        let force = extend_right(&readings, 1); // [わたし][なまえで][す]
+        let (pin, suffix_start) = split_for_reflow(&force, 1);
+        assert_eq!(sliced(&readings, &pin), vec!["わたし", "なまえで"]);
+        assert_eq!(suffix_start, "わたしなまえで".len());
+        // focused の左端 = ピン末尾範囲の開始 = わたし の後。左端が動いていない。
+        assert_eq!(pin[1].start, "わたし".len());
+    }
+
+    #[test]
+    fn reflow_last_segment_has_empty_suffix() {
+        // focused が末尾なら後半は空 (= 再フロー無し・現状維持)。
+        let readings = ["わたし", "なまえ"];
+        let force = extend_left(&readings, 1); // 末尾を縮める → [わたし][なま][え]
+        let last = force.len() - 1;
+        let (_pin, suffix_start) = split_for_reflow(&force, last);
+        let total: usize = readings.concat().len();
+        assert_eq!(suffix_start, total, "末尾 focused は後半が空");
+    }
+
+    #[test]
+    fn reflow_empty_force_is_safe() {
+        let (pin, suffix_start) = split_for_reflow(&[], 0);
+        assert!(pin.is_empty());
+        assert_eq!(suffix_start, 0);
     }
 }
