@@ -87,6 +87,11 @@ enum Commands {
         /// フォールバック限定補正でどれだけ救えるかの数値。既定ファイル eval/typo.tsv。
         #[arg(long)]
         typo: bool,
+        /// 低品質分割 (#232) の混入率を測る。表層 Golden の逆向き＝「このジャンク表層は
+        /// 上位に来てはいけない」を数値化する。junk 混入率 (Top-1/3/5) と「ゴミが正解語より
+        /// 上」率を出す。実機のジャンクは libakaza 由来なので `--libakaza` 必須。既定 eval/lowquality.tsv。
+        #[arg(long)]
+        lowquality: bool,
     },
     /// ローマ字をかなに変換
     Romaji {
@@ -284,6 +289,7 @@ fn main() -> Result<()> {
             segment,
             phrase,
             typo,
+            lowquality,
         } => {
             if segment {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/golden_seg.tsv"));
@@ -294,6 +300,9 @@ fn main() -> Result<()> {
             } else if typo {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/typo.tsv"));
                 cmd_eval_typo(&path, libakaza, personal, show_misses)
+            } else if lowquality {
+                let path = file.unwrap_or_else(|| PathBuf::from("eval/lowquality.tsv"));
+                cmd_eval_lowquality(&path, libakaza, personal, show_misses)
             } else {
                 let path = file.unwrap_or_else(|| PathBuf::from("eval/golden.tsv"));
                 cmd_eval(&path, libakaza, personal, show_misses)
@@ -496,6 +505,123 @@ fn cmd_eval(file: &Path, use_libakaza: bool, personal: bool, show_misses: bool) 
                 m.reading.dimmed(),
                 m.expected.white().bold(),
                 rank,
+                m.top.join(" / ").dimmed()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 低品質分割ベンチ (#232): `reading<TAB>junk[<TAB>clean]` の Golden Set で「ジャンク分割が
+/// 上位に混ざる率」を測る。表層 Golden の逆向き計器＝junk が上位に**出てはいけない**。
+/// 実機のジャンクは libakaza 由来なので `--libakaza` 必須。flat `convert` の Top-N で判定する
+/// (調査 claudedocs/2026-12-13-issue232-low-quality-splits.md)。集計は `nuko_core::eval` の
+/// 純粋関数 (CI テスト済)。ここは I/O と変換呼び出しだけ。
+fn cmd_eval_lowquality(
+    file: &Path,
+    use_libakaza: bool,
+    personal: bool,
+    show_misses: bool,
+) -> Result<()> {
+    use nuko_core::eval::{LowQualityCaseResult, LowQualitySummary};
+
+    if !use_libakaza {
+        anyhow::bail!(
+            "低品質分割ベンチは実機相当の変換 (libakaza) を測るものです。`--libakaza` を付けてください"
+        );
+    }
+
+    let text = std::fs::read_to_string(file).map_err(|e| {
+        anyhow::anyhow!("低品質分割 Golden Set を読めません {}: {e}", file.display())
+    })?;
+    let engine = build_convert_engine(use_libakaza, personal)?;
+    let context = nuko_core::conversion::ConversionContext::new();
+
+    let mut summary = LowQualitySummary::new();
+    let mut hits: Vec<LowQualityCaseResult> = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // reading <TAB> junk [<TAB> clean]
+        let mut cols = line.split('\t').map(str::trim);
+        let (Some(reading), Some(junk)) = (cols.next(), cols.next()) else {
+            eprintln!("{} 区切り(TAB)が無い行をスキップ: {line}", "⚠".yellow());
+            continue;
+        };
+        let clean = cols.next().filter(|s| !s.is_empty());
+        let candidates = engine.convert(reading, &context)?;
+        let surfaces: Vec<String> = candidates.iter().map(|c| c.surface.clone()).collect();
+        let case = LowQualityCaseResult::evaluate(reading, junk, clean, &surfaces);
+        if case.junk_in_top(5) {
+            hits.push(case.clone());
+        }
+        summary.add(&case);
+    }
+
+    let personal_note = if personal { " + 個人学習" } else { "" };
+    println!(
+        "{}",
+        "=== 低品質分割ベンチ (#232・低いほど良い) ==="
+            .cyan()
+            .bold()
+    );
+    println!("Golden Set : {} ({} 件)", file.display(), summary.total);
+    println!("バックエンド: libakaza{personal_note}  (flat convert の Top-N で junk の順位を判定)");
+    println!();
+    println!(
+        "  junk Top-1 混入 : {:>6.2}%  ({}/{})  ← ジャンクが 1 位",
+        summary.junk_top1_rate() * 100.0,
+        summary.junk_top1,
+        summary.total
+    );
+    println!(
+        "  junk Top-3 混入 : {:>6.2}%  ({}/{})",
+        summary.junk_top3_rate() * 100.0,
+        summary.junk_top3,
+        summary.total
+    );
+    println!(
+        "  junk Top-5 混入 : {:>6.2}%  ({}/{})",
+        summary.junk_top5_rate() * 100.0,
+        summary.junk_top5,
+        summary.total
+    );
+    if summary.with_clean > 0 {
+        println!(
+            "  ゴミが正解語より上: {:>6.2}%  ({}/{})  ← #232 の実害",
+            summary.junk_above_clean_rate() * 100.0,
+            summary.junk_above_clean,
+            summary.with_clean
+        );
+    }
+
+    if show_misses && !hits.is_empty() {
+        println!();
+        println!(
+            "{}",
+            format!("=== junk が Top-5 に混入した {} 件 ===", hits.len())
+                .yellow()
+                .bold()
+        );
+        for m in &hits {
+            let jrank = m
+                .junk_rank
+                .map_or_else(|| "圏外".to_string(), |r| format!("{r}位"));
+            let crank = m.clean.as_ref().map(|c| {
+                let r = m
+                    .clean_rank
+                    .map_or_else(|| "圏外".to_string(), |r| format!("{r}位"));
+                format!("  正解 {} ({})", c.white().bold(), r)
+            });
+            println!(
+                "  {} → ジャンク {} ({}){}  実際: {}",
+                m.reading.dimmed(),
+                m.junk.red(),
+                jrank,
+                crank.unwrap_or_default(),
                 m.top.join(" / ").dimmed()
             );
         }
