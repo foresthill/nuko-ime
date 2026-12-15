@@ -1276,6 +1276,9 @@ impl ConversionEngine {
         // ソート直前 = 学習/ユーザー辞書/訂正の全ブーストが乗った最終スコアで「最上位が実語か」を見る。
         curate_pseudo_words(candidates.all_mut());
 
+        // 万スケールの数+ねん は円(金額)へ収束 (①規則クラス, #2026-12-15 調査)。学習帯なら無変化。
+        boost_manscale_yen_over_year(candidates.all_mut(), reading);
+
         // スコア順にソート
         candidates.sort_by_score();
 
@@ -1426,6 +1429,11 @@ impl ConversionEngine {
         // 候補キュレーション: 機械生成の疑似語を下位へ沈める (全ブースト適用後に最後)。
         for seg in &mut segmented.segments {
             curate_pseudo_words(&mut seg.candidates);
+            // 万スケールの数+ねん は円(金額)へ収束 (flat と同じ規則。両経路配線 #178/#184)。
+            let reading = seg.reading.clone();
+            boost_manscale_yen_over_year(&mut seg.candidates, &reading);
+            seg.candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+            seg.select(0);
         }
     }
 
@@ -1987,6 +1995,58 @@ fn boost_representative_symbol(candidates: &mut CandidateList) {
     }
 }
 
+/// 年/円 のどちらかが「学習帯」(libakaza 既定帯より上) に居れば、規則ブーストは引っ込める
+/// しきい値。Layer0 頻度 (200_000+) / 訂正 (300_000) / crown / ユーザー辞書は必ずこの上に乗る
+/// ので、ユーザーが `二万年` を教えていればここで弾かれ規則は何もしない。libakaza 既定は
+/// ~98k なのでこの帯では規則が効く。詳細は [`boost_manscale_yen_over_year`]。
+const MANSCALE_LEARNING_FLOOR: i32 = 150_000;
+
+/// `<数>まんねん` 形の読みか (万スケールの数 + ねん)。素の `まんねん`(=万年) は除外する。
+fn is_manscale_yen_year_reading(reading: &str) -> bool {
+    reading.ends_with("まんねん") && reading != "まんねん"
+}
+
+/// 万スケールの数 + ねん は「円 (金額)」へ収束させる (①規則クラス・2026-12-15 調査)。
+///
+/// ローマ字 `nimannen`→`にまんねん` は設計どおり (romaji.rs の kanna→かんな 互換。アポスト
+/// ロフィは勧めない)。変換層は #192 の代替読み `にまんえん` を生成済だが、リテラル
+/// `にまんねん→年` が代替 `にまんえん→円` を僅差で上回り #1 になる。万スケールでは金額が
+/// 圧倒的高頻度 (二万円 ≫ 二万年) なので、最上位の円候補 1 つだけを その場の最上位 年候補の
+/// 1 つ上へ出す (記号ブースト #204 と同型の「代表 1 件だけ相対的に持ち上げる」方式)。
+///
+/// **学習は壊さない**: 年/円 のどちらかが学習帯 ([`MANSCALE_LEARNING_FLOOR`] 以上) に居れば
+/// 何もしない (= ユーザーが `二万年` を教えたら尊重)。既に円が年より上なら無変化。
+/// 小さい数 (三年/百年/千年) は読みが「まんねん」で終わらないので対象外。億 (おくねん) は
+/// 46億年 等が本命なので [`is_manscale_yen_year_reading`] が拾わない (まん限定)。
+fn boost_manscale_yen_over_year(cands: &mut [Candidate], reading: &str) {
+    if !is_manscale_yen_year_reading(reading) {
+        return;
+    }
+    let ends_yen = |c: &Candidate| c.surface.ends_with('円');
+    let ends_year = |c: &Candidate| c.surface.ends_with('年');
+    let best_year = cands.iter().filter(|c| ends_year(c)).map(|c| c.score).max();
+    let best_yen = cands.iter().filter(|c| ends_yen(c)).map(|c| c.score).max();
+    let (Some(best_year), Some(best_yen)) = (best_year, best_yen) else {
+        return;
+    };
+    // 学習が絡む帯なら触らない (教えた年/円を尊重)。既に円が上なら無変化。
+    if best_year >= MANSCALE_LEARNING_FLOOR || best_yen >= MANSCALE_LEARNING_FLOOR {
+        return;
+    }
+    if best_yen > best_year {
+        return;
+    }
+    // 最上位スコアの円候補 1 件だけを年の 1 つ上へ (クリーン読み …えん の Top-1 に揃う)。
+    let target = best_year.saturating_add(1);
+    let mut boosted = false;
+    for c in cands.iter_mut() {
+        if !boosted && ends_yen(c) && c.score == best_yen {
+            c.score = target;
+            boosted = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2005,6 +2065,77 @@ mod tests {
             "純カタカナ外来語も疑似語扱い (降格は top で守る)"
         );
         assert!(!is_pseudo_word(""), "空は疑似語でない");
+    }
+
+    // ---- 万スケール 数+ねん → 円 収束 (boost_manscale_yen_over_year) ----
+
+    fn cand(surface: &str, score: i32) -> Candidate {
+        Candidate::new(surface, "にまんねん").with_score(score)
+    }
+
+    #[test]
+    fn manscale_reading_predicate_excludes_bare_and_small() {
+        assert!(is_manscale_yen_year_reading("にまんねん"));
+        assert!(is_manscale_yen_year_reading("いちまんねん"));
+        assert!(is_manscale_yen_year_reading("ごせんまんねん"));
+        assert!(
+            !is_manscale_yen_year_reading("まんねん"),
+            "素の万年は対象外"
+        );
+        assert!(!is_manscale_yen_year_reading("さんねん"), "三年は対象外");
+        assert!(!is_manscale_yen_year_reading("ひゃくねん"), "百年は対象外");
+        assert!(
+            !is_manscale_yen_year_reading("いちおくねん"),
+            "億年は本命なので除外"
+        );
+    }
+
+    #[test]
+    fn manscale_lifts_yen_above_year_in_libakaza_band() {
+        // --explain 実測に合わせた帯 (年がわずかに上)。円を年の 1 つ上へ。
+        let mut c = vec![
+            cand("20000年", 98382),
+            cand("二万年", 98380),
+            cand("20000円", 98184),
+        ];
+        boost_manscale_yen_over_year(&mut c, "にまんねん");
+        let yen = c.iter().find(|x| x.surface == "20000円").unwrap().score;
+        let year = c.iter().find(|x| x.surface == "20000年").unwrap().score;
+        assert!(yen > year, "円 ({yen}) が年 ({year}) を上回る");
+    }
+
+    #[test]
+    fn manscale_respects_learned_year() {
+        // ユーザーが 二万年 を教えた (学習帯)。規則は引っ込み、年のまま。
+        let mut c = vec![cand("二万年", 200_010), cand("20000円", 98184)];
+        boost_manscale_yen_over_year(&mut c, "にまんねん");
+        assert_eq!(
+            c.iter().find(|x| x.surface == "20000円").unwrap().score,
+            98184,
+            "学習帯では円を触らない"
+        );
+    }
+
+    #[test]
+    fn manscale_noop_when_yen_already_top() {
+        let mut c = vec![cand("20000円", 98400), cand("20000年", 98382)];
+        boost_manscale_yen_over_year(&mut c, "にまんねん");
+        assert_eq!(
+            c.iter().find(|x| x.surface == "20000円").unwrap().score,
+            98400,
+            "既に円が上なら無変化"
+        );
+    }
+
+    #[test]
+    fn manscale_noop_for_small_number_reading() {
+        let mut c = vec![cand("三年", 98382), cand("三円", 98184)];
+        boost_manscale_yen_over_year(&mut c, "さんねん");
+        assert_eq!(
+            c.iter().find(|x| x.surface == "三円").unwrap().score,
+            98184,
+            "さんねんは対象外=三年のまま"
+        );
     }
 
     #[test]
