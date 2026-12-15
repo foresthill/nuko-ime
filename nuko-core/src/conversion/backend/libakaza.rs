@@ -232,6 +232,54 @@ impl LibakazaBackend {
         })
     }
 
+    /// `reading` 全体を **1 文節 (= 単一の語)** でカバーできる表層の集合を返す。
+    ///
+    /// 送りがな語 (のむ→飲む / たかい→高い) や全漢字語 (にんい→任意・仁井 / しんい→真意) は
+    /// 単一語なので含まれる。一方、libakaza が「完全語＋かな余り」で連結した低品質分割
+    /// (にんい→`人`+`い`=人い、しんい→`新`+`い`=新い) は **2 文節のパス**なので含まれない。
+    ///
+    /// これが #232 の肝: 「人い」(ジャンク) と「高い」(正当な送りがな) は**表層が同型**
+    /// (漢字+かな) で表面だけでは区別できないが、「単一語として存在するか」は**辞書が知っている**。
+    /// この集合を使えば、送りがな語を壊さずに低品質分割だけを降格できる
+    /// ([`crate::conversion::engine`] の相対降格 #232・案2)。
+    ///
+    /// 構成: (1) 最良分割が単一文節ならその全候補、(2) k-best の単一文節パスの表層。
+    #[must_use]
+    pub fn whole_word_surfaces(&self, reading: &str) -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        if reading.is_empty() {
+            return set;
+        }
+        // (1) 最良分割が単一文節なら、その全候補 = その読み全体の単一語 (信仰/進行/… の全列)。
+        if let Ok(segments) = self.engine.convert(reading, None) {
+            if segments.len() == 1 {
+                if let Some(first) = segments.first() {
+                    for c in first {
+                        let s = c.surface_with_dynamic();
+                        if !s.is_empty() {
+                            set.insert(s);
+                        }
+                    }
+                }
+            }
+        }
+        // (2) k-best のうち **単一文節パス** の表層も単一語 (複数文節パス=連結分割は除外)。
+        //     k は convert() の 9 より広めに取り、低頻度の単一語も拾って誤降格を減らす。
+        if let Ok(paths) = self.engine.convert_k_best(reading, None, 16) {
+            for path in paths {
+                if path.segments.len() == 1 {
+                    if let Some(c) = path.segments.first().and_then(|seg| seg.first()) {
+                        let s = c.surface_with_dynamic();
+                        if !s.is_empty() {
+                            set.insert(s);
+                        }
+                    }
+                }
+            }
+        }
+        set
+    }
+
     /// 読み (ひらがな) を文節別に変換し、`SegmentedConversion` を返す。
     ///
     /// Phase 1.3 Step 1 で追加 (案 B = 文節別 API)。

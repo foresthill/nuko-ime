@@ -141,6 +141,61 @@ fn curate_pseudo_words(cands: &mut [Candidate]) {
     cands.sort_by_key(|c| std::cmp::Reverse(c.score));
 }
 
+/// 表層が漢字 (CJK 統合漢字) を 1 文字でも含むか。
+fn contains_kanji(surface: &str) -> bool {
+    surface
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+/// 低品質分割 (#232) を、同読みの**単一語**より下へ相対的に降格する。
+///
+/// `whole_words` = その読み全体を **1 語** でカバーできる表層の集合
+/// ([`LibakazaBackend::whole_word_surfaces`])。送りがな語 (飲む/高い) も全漢字語 (任意/真意) も
+/// 単一語なのでここに含まれ、libakaza が連結した低品質分割 (人い=人|い、新い=新|い) は含まれない。
+///
+/// 案2 (相対降格): 漢字を含むのに **単一語でない** 候補 (= 連結された低品質分割) が、同読みの
+/// 単一語 (漢字を含むもの) より上位にいるとき、その単一語の直下へ落とす。「単一語か」を辞書
+/// (libakaza) に委ねることで、表層が同型でも安全に切り分く (CLAUDE.md #232):
+/// - **#232 を直す**: 人い/新い/質もん は単一語でない → 任意/真意/質問 (単一語) の下へ。
+/// - **送りがなを壊さない**: 飲む/高い/幸せ/考える は**単一語**なので降格対象にならない
+///   (naive な「漢字+末尾かな」判定だと の無/高井 を兄弟と誤認して送りがなを巻き込んだ回帰の根治)。
+/// - **ⓐ の `勉強う` は対象外**: べんきょうう に単一語の anchor が無い (勉強 は べんきょう) ので不発。
+///   これは近傍ベースのタイポ許容 (ⓐ) の担当で、案2 の射程外 (設計どおり)。
+///
+/// 降格は「anchor (単一語) の最高スコア − 1」へ**下げるだけ** (昇格はしない)。`whole_words` が
+/// 空 (非 akaza ビルド / backend 不在) なら anchor が立たず完全に無変化。候補は消えず順序だけ
+/// 下がる。純粋関数。flat と segmented の両経路から呼ぶ (CLAUDE.md #178/#184)。
+fn demote_low_quality_splits(
+    cands: &mut [Candidate],
+    whole_words: &std::collections::HashSet<String>,
+) {
+    if whole_words.is_empty() {
+        return;
+    }
+    // anchor = 漢字を含む「単一語」候補の最高スコア。これが低品質分割の降格先 (直下)。
+    let Some(anchor) = cands
+        .iter()
+        .filter(|c| contains_kanji(&c.surface) && whole_words.contains(&c.surface))
+        .map(|c| c.score)
+        .max()
+    else {
+        return; // 単一語の漢字 anchor が無い (勉強う 等) → 不発
+    };
+    let mut changed = false;
+    for c in cands.iter_mut() {
+        // 漢字を含むが単一語でない (= 連結分割) 候補が anchor と同点以上なら、直下へ降格。
+        let is_split = contains_kanji(&c.surface) && !whole_words.contains(&c.surface);
+        if is_split && c.score >= anchor {
+            c.score = anchor.saturating_sub(1);
+            changed = true;
+        }
+    }
+    if changed {
+        cands.sort_by_key(|c| std::cmp::Reverse(c.score));
+    }
+}
+
 /// libakaza 由来候補に上乗せする優先度ブースト。
 ///
 /// 静的辞書のスコアは概ね -100〜100 のレンジ、libakaza の cost_to_score は
@@ -1107,6 +1162,33 @@ impl ConversionEngine {
         }
     }
 
+    /// `reading`（と nn 代替読み）全体を **1 語** でカバーできる表層の集合。
+    ///
+    /// 低品質分割 (#232) の相対降格 [`demote_low_quality_splits`] の anchor 判定に使う。
+    /// nn 代替読み (にんに→にんい) 由来の実語 (任意=にんい の単一語) も含めるため、
+    /// 候補生成 (`merge_libakaza_candidates`) と同じ代替集合で union する（でないと入力読み
+    /// にんに では任意が単一語に見えず「分割」と誤認して降格する回帰になる）。
+    /// backend が無い（非 akaza / モデル未 load）なら空集合 = 降格は完全に不発。
+    fn whole_words_for(&self, reading: &str) -> std::collections::HashSet<String> {
+        #[cfg(feature = "akaza")]
+        if let Some(b) = self.libakaza.as_ref() {
+            let mut set = std::collections::HashSet::new();
+            for alt in nn_alternate_readings(reading) {
+                set.extend(b.whole_word_surfaces(&alt));
+            }
+            return set;
+        }
+        let _ = reading;
+        std::collections::HashSet::new()
+    }
+
+    /// curate 後の規則クラス後処理 (flat)。segmented 側の文節ループと同じ順序で効かせる。
+    /// ① 低品質分割 (#232) を単一語の下へ相対降格 ② 万スケール数+ねん→円 収束 (学習帯は無変化)。
+    fn apply_flat_rule_nudges(&self, cands: &mut [Candidate], reading: &str) {
+        demote_low_quality_splits(cands, &self.whole_words_for(reading));
+        boost_manscale_yen_over_year(cands, reading);
+    }
+
     /// かなを漢字に変換
     ///
     /// # 引数
@@ -1276,8 +1358,8 @@ impl ConversionEngine {
         // ソート直前 = 学習/ユーザー辞書/訂正の全ブーストが乗った最終スコアで「最上位が実語か」を見る。
         curate_pseudo_words(candidates.all_mut());
 
-        // 万スケールの数+ねん は円(金額)へ収束 (①規則クラス, #2026-12-15 調査)。学習帯なら無変化。
-        boost_manscale_yen_over_year(candidates.all_mut(), reading);
+        // 規則クラス後処理: 低品質分割の降格 (#232) + 万スケール数+ねん→円 収束。curate 後に判定。
+        self.apply_flat_rule_nudges(candidates.all_mut(), reading);
 
         // スコア順にソート
         candidates.sort_by_score();
@@ -1427,13 +1509,21 @@ impl ConversionEngine {
             }
         }
         // 候補キュレーション: 機械生成の疑似語を下位へ沈める (全ブースト適用後に最後)。
+        // 続けて低品質分割 (#232) を単一語の下へ相対降格する (両経路に効かせる #178/#184)。
+        // 単一語集合は文節の読みごとに libakaza へ問う (送りがなと連結分割を辞書で切り分く)。
         for seg in &mut segmented.segments {
             curate_pseudo_words(&mut seg.candidates);
+            // nn 代替読み由来の実語も単一語に含める (flat と同じ理由・merge_nn_alternates と対応)。
+            let mut whole_words = std::collections::HashSet::new();
+            for alt in nn_alternate_readings(&seg.reading) {
+                whole_words.extend(backend.whole_word_surfaces(&alt));
+            }
+            demote_low_quality_splits(&mut seg.candidates, &whole_words);
             // 万スケールの数+ねん は円(金額)へ収束 (flat と同じ規則。両経路配線 #178/#184)。
             let reading = seg.reading.clone();
             boost_manscale_yen_over_year(&mut seg.candidates, &reading);
             seg.candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
-            seg.select(0);
+            seg.select(0); // 降格/収束で並びが変わったら先頭 (最良) を選び直す
         }
     }
 
@@ -2205,6 +2295,102 @@ mod tests {
                 > 0,
             "全角カタカナは未知語ガードで保全"
         );
+    }
+
+    // ---- 低品質分割 (#232) の相対降格の純粋関数テスト ----
+
+    fn ww(surfaces: &[&str]) -> std::collections::HashSet<String> {
+        surfaces.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn contains_kanji_detects_cjk() {
+        assert!(contains_kanji("任意"));
+        assert!(contains_kanji("飲む"), "漢字+かな");
+        assert!(!contains_kanji("にんい"), "全かな");
+        assert!(!contains_kanji("ニンイ"));
+        assert!(!contains_kanji("😄"), "絵文字は漢字でない");
+        assert!(!contains_kanji(""));
+    }
+
+    /// #232: 単一語の anchor (真意) が在り、連結分割 (新い=単一語でない) が上位なら直下へ降格。
+    #[test]
+    fn demote_low_quality_split_below_single_word_anchor() {
+        let cand = |s: &str, score: i32| Candidate::new(s, "しんい").with_score(score);
+        let mut cands = vec![
+            cand("新い", 98_000), // 連結分割 (単一語でない)
+            cand("真意", 97_500), // 単一語 anchor
+            cand("しんい", -100),
+        ];
+        // 真意 は単一語、新い は単一語でない。
+        demote_low_quality_splits(&mut cands, &ww(&["真意"]));
+        assert_eq!(cands[0].surface, "真意", "単一語が最上位に戻る");
+        let shin_i = cands.iter().find(|c| c.surface == "新い").unwrap();
+        assert!(shin_i.score < 97_500, "新い は anchor の直下へ降格");
+        assert_eq!(cands.len(), 3, "降格は候補を消さない");
+    }
+
+    /// 送りがな保護 (回帰の根治): 飲む は **単一語**なので、ジャンク の無 が在っても降格されない。
+    #[test]
+    fn demote_keeps_okurigana_word_that_is_single_word() {
+        let cand = |s: &str, score: i32| Candidate::new(s, "のむ").with_score(score);
+        let mut cands = vec![
+            cand("飲む", 98_000), // 送りがな・単一語 (= anchor にもなる)
+            cand("の無", 97_000), // 漢字+かな だが単一語でない (ジャンク)
+        ];
+        // 飲む は単一語、の無 は単一語でない。
+        demote_low_quality_splits(&mut cands, &ww(&["飲む"]));
+        assert_eq!(cands[0].surface, "飲む", "単一語の送りがな語は最上位を維持");
+        assert_eq!(
+            cands[0].score, 98_000,
+            "飲む のスコアは不変 (降格対象でない)"
+        );
+        // ジャンク の無 は anchor 飲む の下 (score 97_000 < 98_000) なので元から下。無変化でも可。
+    }
+
+    /// 全漢字ジャンク (高井) が在っても、送りがな (高い) が単一語なら巻き込まない。
+    /// naive 版が 高い を 高井 の下へ落として回帰させたケースの pin。
+    #[test]
+    fn demote_does_not_sink_adjective_under_homophone_name() {
+        let cand = |s: &str, score: i32| Candidate::new(s, "たかい").with_score(score);
+        let mut cands = vec![
+            cand("高い", 98_000), // 送りがな形容詞・単一語
+            cand("高井", 97_000), // 全漢字の姓・単一語
+            cand("他界", 96_000), // 全漢字・単一語
+        ];
+        let before = cands.clone();
+        // いずれも単一語 (= 連結分割は無い) → 降格対象ゼロ → 並び不変。
+        demote_low_quality_splits(&mut cands, &ww(&["高い", "高井", "他界"]));
+        assert_eq!(cands[0].surface, before[0].surface, "高い が最上位のまま");
+        for (a, b) in cands.iter().zip(before.iter()) {
+            assert_eq!(a.score, b.score, "全て単一語なのでスコア不変");
+        }
+    }
+
+    /// ⓐ 射程外: べんきょうう に単一語 anchor が無ければ 勉強う は降格されない (案2 の対象外)。
+    #[test]
+    fn demote_leaves_benkyou_u_to_typo_tolerance() {
+        let cand = |s: &str, score: i32| Candidate::new(s, "べんきょうう").with_score(score);
+        let mut cands = vec![cand("勉強う", 98_000), cand("べんきょうう", -100)];
+        // 勉強う は単一語でなく、単一語の漢字 anchor も無い (勉強 は べんきょう) → 空集合。
+        demote_low_quality_splits(&mut cands, &ww(&[]));
+        assert_eq!(
+            cands[0].surface, "勉強う",
+            "anchor が無いので不発 (ⓐ の担当)"
+        );
+    }
+
+    /// whole_words が空 (非 akaza / backend 不在) なら完全に無変化。
+    #[test]
+    fn demote_noop_when_no_whole_words() {
+        let cand = |s: &str, score: i32| Candidate::new(s, "しんい").with_score(score);
+        let mut cands = vec![cand("新い", 98_000), cand("真意", 97_500)];
+        let before = cands.clone();
+        demote_low_quality_splits(&mut cands, &ww(&[]));
+        for (a, b) in cands.iter().zip(before.iter()) {
+            assert_eq!(a.surface, b.surface);
+            assert_eq!(a.score, b.score, "空集合なら無変化");
+        }
     }
 
     /// segmented 経路の帯 = libakaza の **生スコア (大きな負値)**。固定値への降格では実語より
