@@ -208,6 +208,15 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 
 実装: [`nuko-core/src/conversion/extend_clause.rs`](nuko-core/src/conversion/extend_clause.rs) の `extend_right` / `extend_left` (純粋関数、テスト付き) → `ConversionEngine::resize_segment` → controller の `handle_segment_resize`。
 
+### 右側スナップ再フロー (PR #273・v1、メンテナ要望 2026-12-14)
+
+**文節を 1 つ伸縮したら、focused より右の (まだ手を付けていない) 区間は libakaza に自由再分割させて「カチッと嵌める」。左＋focused は固定＝自分で調整した所はぶらさない。** 従来 `resize_segment` は全境界を `force_ranges` で凍結していたため「1 箇所動かすと他の文節が嵌らない」状態だった。
+
+- 分割点は `extend_clause::split_for_reflow(force, focused)` (純粋関数・テスト付き) が計算: 前半 = `force[0..=focused]` を強制境界で固定、後半 = focused 右端から自由再分割。
+- focused の**左端は不変**なので「右端だけ動かす」上記仕様と両立する。後半の文節数が変わっても focused は前半側なので index はずれない。
+- **v1 の射程**: 右側を手で調整した後に左へ戻ると右の調整は再フローで流れる。全境界のピン追跡 (`SegmentedConversion` にピン集合を持ち resize 間で保持) は controller.rs を触るため **smoke test 必須の v2** (別 PR)。
+- ⚠️ resize は IMK 駆動で自動 eval が無い → **実機 smoke test が受け入れゲート** (落とし穴 #9 の smoke ルール項目 4)。
+
 ## 静的辞書とモデル辞書の補完関係
 
 `nuko-core/src/dictionary/system.rs` は **ハードコードの静的辞書** (現在約 230 エントリ)。libakaza モデルの dict (SKK-JISYO.akaza、~1M エントリ) が大規模だが、まだ拾いきれない日常頻出語が出てくる。
