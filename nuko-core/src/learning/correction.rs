@@ -208,7 +208,7 @@ pub(crate) const CORRECTION_WEIGHT: u32 = 5;
 /// tiebreak 用) を入れる。返る `preferences` は reading 昇順で安定し、`corrections.toml`
 /// はバイト単位で再現する (churn-free)。
 ///
-/// # 実装の真実源は [`CountStore`]
+/// # 実装の真実源は [`CountStore`](super::count_store::CountStore)
 ///
 /// fold ロジック (重み付け集計 → 選好導出) は [`CountStore`](super::count_store::CountStore)
 /// に一本化してあり、この関数は**そこへ委譲する**だけ。生イベント列を毎回なめるのは

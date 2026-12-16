@@ -53,7 +53,7 @@ impl CountStore {
     }
 
     /// 確定 1 件を加算する。`picked > 0` (既定でない候補を選んだ) なら重みを
-    /// [`DELIBERATE_PICK_WEIGHT`] に、それ以外 (先頭確定) は 1 にする
+    /// `DELIBERATE_PICK_WEIGHT` に、それ以外 (先頭確定) は 1 にする
     /// (= `extract_corrections` の Commit 分岐と同一)。
     pub fn record_commit(&mut self, reading: &str, surface: &str, picked: Option<usize>) {
         if reading.is_empty() || surface.is_empty() {
@@ -73,7 +73,7 @@ impl CountStore {
         entry.1 = entry.1.saturating_add(weight); // 重み合計
     }
 
-    /// 打ち直し訂正 1 件を加算する。訂正後の表層に [`CORRECTION_WEIGHT`] を**重みだけ**
+    /// 打ち直し訂正 1 件を加算する。訂正後の表層に `CORRECTION_WEIGHT` を**重みだけ**
     /// 加える (生回数は Commit 側で数える = `extract_corrections` の Correction 分岐と同一)。
     pub fn record_correction(&mut self, reading: &str, corrected: &str) {
         if reading.is_empty() || corrected.is_empty() {
