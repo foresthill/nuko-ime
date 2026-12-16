@@ -4,6 +4,7 @@
 
 pub mod context;
 pub mod correction;
+pub mod count_store;
 pub mod date_format;
 pub mod dream_history;
 pub mod dreaming;
@@ -17,6 +18,7 @@ pub mod segmentation;
 
 pub use context::{ContextFrequencyEntry, ContextFrequencyStore, CONTEXT_MATCH_MARGIN};
 pub use correction::{extract_corrections, CorrectionStore, Preference};
+pub use count_store::CountStore;
 pub use date_format::{DateFormatEntry, DateFormatStore};
 pub use dreaming::{
     build_prompt, digest_observations, merge_proposals, parse_proposal, DreamProposal,

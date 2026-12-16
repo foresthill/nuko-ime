@@ -10,7 +10,6 @@
 //!
 //! 詳細設計: [`docs/LEARNING_ARCHITECTURE.md`](../../../docs/LEARNING_ARCHITECTURE.md)。
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -184,14 +183,14 @@ impl CorrectionStore {
 /// 「先頭候補は違うので下の候補を選んだ」= 明示的な訂正シグナル (① picked-index)。
 /// 単なる反復より強く効かせ、`min_seen = 2` なら **1 回の意図的な選択で** 選好化される。
 /// 事故 (うっかり選択) は、以降の実使用で多数決が塗り替えるので self-correcting。
-const DELIBERATE_PICK_WEIGHT: u32 = 3;
+pub(crate) const DELIBERATE_PICK_WEIGHT: u32 = 3;
 
 /// ② 打ち直し (Correction イベント) で訂正後の表層に加える重み。
 ///
 /// 「一度確定したが違ったので、同じ読みを別の字で確定し直した」= 最も強い訂正
 /// シグナル。既定でない選択 ([`DELIBERATE_PICK_WEIGHT`]) よりさらに強くし、
 /// `min_seen = 2` なら **1 回の打ち直しで確実に** 訂正後が選好になるようにする。
-const CORRECTION_WEIGHT: u32 = 5;
+pub(crate) const CORRECTION_WEIGHT: u32 = 5;
 
 /// 観察ログから選好を **決定論的に** 抽出する(Layer 2 の心臓)。
 ///
@@ -208,76 +207,17 @@ const CORRECTION_WEIGHT: u32 = 5;
 /// `seen` には **生のコミット回数** (透明性用) を、`weight` には重み合計 (bias の
 /// tiebreak 用) を入れる。返る `preferences` は reading 昇順で安定し、`corrections.toml`
 /// はバイト単位で再現する (churn-free)。
+///
+/// # 実装の真実源は [`CountStore`]
+///
+/// fold ロジック (重み付け集計 → 選好導出) は [`CountStore`](super::count_store::CountStore)
+/// に一本化してあり、この関数は**そこへ委譲する**だけ。生イベント列を毎回なめるのは
+/// 一度きりの移行や CLI 用で、実機の確定ごとの学習は `CountStore` を増分更新する
+/// (詳細は `count_store` モジュール doc / PR #276 の follow-up)。二重実装を持たないので
+/// この関数の既存テストがそのまま `CountStore` の等価性テストを兼ねる。
 #[must_use]
 pub fn extract_corrections(events: &[ObservationEvent], min_seen: u32) -> CorrectionStore {
-    // reading -> surface -> (生の回数, 重み合計)。BTreeMap で決定論的順序。
-    let mut tally: BTreeMap<String, BTreeMap<String, (u32, u32)>> = BTreeMap::new();
-    for ev in events {
-        match ev {
-            ObservationEvent::Commit {
-                reading,
-                surface,
-                picked,
-                ..
-            } => {
-                if reading.is_empty() || surface.is_empty() {
-                    continue;
-                }
-                let weight = match picked {
-                    Some(p) if *p > 0 => DELIBERATE_PICK_WEIGHT,
-                    _ => 1,
-                };
-                let entry = tally
-                    .entry(reading.clone())
-                    .or_default()
-                    .entry(surface.clone())
-                    .or_default();
-                entry.0 += 1; // 生の回数
-                entry.1 += weight; // 重み合計
-            }
-            // ② 打ち直し: 同じ読みを別の表層で確定し直した = 明示的な訂正。
-            // 訂正後の表層に **最強の重み** を加える (生の回数は Commit 側で数える)。
-            ObservationEvent::Correction {
-                reading, corrected, ..
-            } => {
-                if reading.is_empty() || corrected.is_empty() {
-                    continue;
-                }
-                let entry = tally
-                    .entry(reading.clone())
-                    .or_default()
-                    .entry(corrected.clone())
-                    .or_default();
-                entry.1 += CORRECTION_WEIGHT; // 重みだけ強く加算
-            }
-        }
-    }
-
-    let mut preferences = Vec::new();
-    for (reading, surfaces) in tally {
-        // 重み合計の降順、同点は surface 昇順で安定
-        let mut ranked: Vec<(&String, &(u32, u32))> = surfaces.iter().collect();
-        ranked.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then_with(|| a.0.cmp(b.0)));
-        if let Some((surface, &(raw, weighted))) = ranked.first() {
-            let surface = *surface;
-            // 恒等選好 (読み == 表層) は除外する。
-            // 「かなを打ってそのまま確定」は変換の選好ではなく素通し入力であり、
-            // その表層を boost しても並び替えの意味がない (句読点「。」等が典型的なノイズ)。
-            if surface.as_str() == reading.as_str() {
-                continue;
-            }
-            if weighted >= min_seen {
-                preferences.push(Preference {
-                    reading,
-                    prefer: surface.clone(),
-                    weight: weighted,
-                    seen: raw,
-                });
-            }
-        }
-    }
-
-    CorrectionStore { preferences }
+    super::count_store::CountStore::from_events(events).to_corrections(min_seen)
 }
 
 #[cfg(test)]

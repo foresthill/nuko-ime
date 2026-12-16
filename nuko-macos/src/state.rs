@@ -1,8 +1,7 @@
 use nuko_core::conversion::{CandidateList, ConversionContext, SegmentedConversion};
 use nuko_core::learning::{
-    extract_corrections, prune_for_cap, should_record_phrase, CorrectionStore, LearningStrength,
-    ObservationEvent, ObservationLog, PhraseStore, RetypeStore, OBS_CAP_HIGH_WATERMARK,
-    OBS_CAP_KEEP_RECENT_COMMITS,
+    extract_corrections, should_record_phrase, CorrectionStore, CountStore, LearningStrength,
+    ObservationEvent, ObservationLog, PhraseStore, RetypeStore,
 };
 use nuko_core::prelude::*;
 use objc2::MainThreadMarker;
@@ -582,36 +581,49 @@ fn recompute_corrections_on_disk(
     let corrections_path = dir.join("corrections.toml");
 
     if obs_enabled {
-        // 観察ログ ∪ 打ち直し から決定論的に再生成 (従来挙動に打ち直しを畳み込む)。
+        // 観察ログを **集計カウント store (counts.json) に増分 fold** してから選好を導出する。
+        //
+        // 旧実装は毎確定 observations.jsonl を全件 read/parse (実機 27MB ≈ 190ms) していた
+        // (「重い・カクカク」の主因)。いまは前回オフセット以降の **新規分だけ** 読み、
+        // CountStore (有界・回数 exact) に足す。CountStore は確定回数でなく unique (読み,表層)
+        // ペア数で頭打ちなので、選好の導出はファイルサイズに依らず速い。
+        //
+        // 学習結果は従来と **数学的に同一**: 増分 fold == 全件 fold == extract_corrections
+        // (nuko-core の incremental_equals_bulk_fold / to_corrections_matches_extract_corrections
+        // / read_from_* テストで pin)。初回 (counts.json 不在) は offset=0 → 全件を 1 度だけ
+        // 読んで移行する (この 1 回だけ重いが背景スレッドなので UI は止まらない)。
         let log = ObservationLog::new(true, dir.join("observations.jsonl"));
-        let events = log.read_all().ok()?;
-        let mut all = events.clone();
-        all.extend(retype_events.iter().cloned());
-        let store = extract_corrections(&all, MIN_SEEN);
-        let _ = store.save(&corrections_path);
+        let counts_path = dir.join("counts.json");
+        let offset_path = dir.join("counts.offset");
 
-        // 観察ログが肥大化したら「学習を壊さない範囲で」間引く。correction 全件 + 現在の
-        // 選好読みの commit 全件 + 直近の非選好 commit を残す。間引き後に (打ち直しも
-        // 畳み込んで) 再抽出した corrections が元と完全一致する時だけ書き戻す = 学習は
-        // 絶対に変わらない。縮みが小さい時は書き直さない (thrash 防止)。
-        if events.len() > OBS_CAP_HIGH_WATERMARK {
-            const MIN_SHRINK: usize = 2_000;
-            let keep_readings: std::collections::BTreeSet<String> = store
-                .preferences
-                .iter()
-                .map(|p| p.reading.clone())
-                .collect();
-            let pruned = prune_for_cap(&events, &keep_readings, OBS_CAP_KEEP_RECENT_COMMITS);
-            let mut pruned_all = pruned.clone();
-            pruned_all.extend(retype_events.iter().cloned());
-            if pruned.len() + MIN_SHRINK <= events.len()
-                && extract_corrections(&pruned_all, MIN_SEEN) == store
-            {
-                let _ = log.rewrite(&pruned);
-            }
+        let len = log.byte_len().unwrap_or(0);
+        let saved_offset = read_count_offset(&offset_path);
+        // ファイルが縮んでいたら (rewrite/clear が走った) 集計を捨てて全件から再構築する。
+        let (mut store, from) = if saved_offset > len {
+            (CountStore::new(), 0)
+        } else {
+            (
+                CountStore::load(&counts_path).unwrap_or_default(),
+                saved_offset,
+            )
+        };
+        let (new_events, new_offset) = log.read_from(from).ok()?;
+        for ev in &new_events {
+            store.record_event(ev);
         }
+        let _ = store.save(&counts_path);
+        let _ = write_count_offset(&offset_path, new_offset);
 
-        Some(store)
+        // 打ち直し (retype.json) は **別ストア (常時ON)**。永続集計 counts.json に混ぜると
+        // 毎 relearn で再投入されて二重計上になるので、一時 clone にだけ畳み込んで選好を
+        // 導出する (= 従来の「events ∪ retype を extract」と同値)。
+        let mut folded = store;
+        for ev in retype_events {
+            folded.record_event(ev);
+        }
+        let corrections = folded.to_corrections(MIN_SEEN);
+        let _ = corrections.save(&corrections_path);
+        Some(corrections)
     } else {
         // 観察 OFF・打ち直しあり: 既存 corrections.toml (手編集/RELEARN結果) を尊重しつつ、
         // 打ち直し分だけ upsert する (手編集を壊さない)。
@@ -622,6 +634,20 @@ fn recompute_corrections_on_disk(
         let _ = store.save(&corrections_path);
         Some(store)
     }
+}
+
+/// counts.json に対応する「どこまで observations.jsonl を集計済みか」のバイトオフセットを読む。
+/// 不在/壊れていれば 0 (= 先頭から全件を集計し直す移行シグナル)。
+fn read_count_offset(path: &std::path::Path) -> u64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// 集計済みオフセットを保存する (次回 relearn はここ以降の新規分だけ読む)。
+fn write_count_offset(path: &std::path::Path, offset: u64) -> std::io::Result<()> {
+    std::fs::write(path, offset.to_string())
 }
 
 /// 確定ホットパスから重い再学習を外すためのデバウンス間隔 (ms)。
@@ -2030,6 +2056,11 @@ pub fn forget_learning_from_window() {
                 win.set_status(&format!("⚠️ 観察ログの書き直しに失敗: {e}"));
                 return;
             }
+            // 集計カウント store を無効化する。でないと次の relearn が counts.json から
+            // 忘れたはずの読みを復活させる (retype.json を purge するのと同じ理由)。縮んだ
+            // 観察ログから次の relearn が全件再構築する (read_from の shrink 検知)。
+            let _ = std::fs::remove_file(dir.join("counts.json"));
+            let _ = std::fs::remove_file(dir.join("counts.offset"));
         }
         let mut all = kept;
         all.extend(retype_correction_events());
