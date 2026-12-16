@@ -288,6 +288,30 @@ mod tests {
         ObservationEvent::commit(reading, surface)
     }
 
+    /// 速度回帰ガード: 大きな観察ログでも `extract_corrections` が線形〜準線形に収まることを
+    /// 緩い閾値で検知する。確定後 relearn の重さ (2026-12「すごく重い」) の再発を CI で捕える。
+    /// ★閾値は実測 (~15ms/50k) に対し桁の余裕を取り、CI のばらつきでは落ちない。O(n²) 等の
+    /// 破滅的退行 (50k で分オーダー) だけを捕らえる意図。
+    #[test]
+    fn extract_corrections_stays_fast_on_large_log() {
+        // 現実的な分布: 多数の読みに少数の表層、一部が高頻度。
+        let mut events = Vec::with_capacity(50_000);
+        for i in 0..50_000u32 {
+            let reading = format!("よみ{}", i % 4_000); // 4000 種の読み
+            let surface = format!("表{}", i % 3); // 読みあたり最大 3 表層
+            events.push(ObservationEvent::commit(&reading, &surface));
+        }
+        let t = std::time::Instant::now();
+        let store = extract_corrections(&events, 2);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            ms < 2_000.0,
+            "extract_corrections が 50k イベントで {ms:.0}ms (>2000ms) = 性能退行の疑い"
+        );
+        // 決定論的に非空 (健全性)。
+        assert!(!store.preferences.is_empty());
+    }
+
     #[test]
     fn extract_makes_preference_above_threshold() {
         // 「きしゃ→記者」を 3 回、「きしゃ→汽車」を 1 回

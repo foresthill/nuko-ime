@@ -7,6 +7,7 @@ use nuko_core::learning::{
 use nuko_core::prelude::*;
 use objc2::MainThreadMarker;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::candidate_panel::CustomCandidatePanel;
@@ -502,6 +503,10 @@ pub fn registration_candidate() -> Option<(String, String)> {
     })
 }
 
+/// 確定後 relearn がバックグラウンドで 1 本だけ走るようにするガード (多重発火抑止)。
+/// スレッド間共有なので thread_local でなく `static AtomicBool`。
+static RELEARN_RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// 確定のたびに観察ログから訂正選好を **再生成して稼働エンジンへ即反映** する。
 ///
 /// これが無いと ①(picked-index)/②(打ち直し) の学習は観察ログに溜まるだけで、
@@ -511,8 +516,11 @@ pub fn registration_candidate() -> Option<(String, String)> {
 /// **オプトイン無効 (観察ログ無効) のときは何もしない** — 観察が空なので relearn
 /// すると既存 corrections を消してしまうため。決定論なので churn は生まない。
 pub fn auto_relearn_after_commit() {
+    // 入力 (thread_local / 観察ログ有効フラグ / 打ち直し) は **メインスレッドで** 採取する。
+    // RETYPE_STORE / OBSERVATION_LOG は thread_local なのでバックグラウンドからは読めない。
     let obs_enabled = with_observation(ObservationLog::is_enabled);
     let retype_events = retype_correction_events();
+    let avoided = retype_avoided_pairs();
     // 観察ログ無効 **かつ** 打ち直しも無いなら何もしない (既存 corrections を壊さない)。
     // = 従来の early-return を保ちつつ、打ち直しがあるときだけ opt-in 無しでも反映する。
     if !obs_enabled && retype_events.is_empty() {
@@ -521,14 +529,62 @@ pub fn auto_relearn_after_commit() {
     let Some(dir) = nuko_app_support_dir() else {
         return;
     };
+
+    // ★重い部分 (observations.jsonl の read/parse + extract + prune + file 書き戻し) は
+    // バックグラウンドスレッドで走らせる。実機で 27MB 規模に育ち ~230ms の同期処理になって
+    // いて、これを確定ホットパス (メインスレッド) で回すと UI が刻々止まる (2026-12 メンテナ
+    // 報告「すごく重い・カクカク」。実測 read 189ms + extract 40ms)。file I/O と純粋計算だけ
+    // なので thread_local に触れない → 安全に off-main できる。エンジン反映だけメインへ戻す
+    // (dreaming の start_ai_dreaming_async と同型のパターン)。
+    //
+    // 多重発火は RELEARN_RUNNING で 1 本に抑える。relearn は現在のファイル内容から決定論的に
+    // 再生成するので、in-flight 中にスキップしても次の確定デバウンスで追従する (eventual)。
+    if RELEARN_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let store = recompute_corrections_on_disk(&dir, obs_enabled, &retype_events);
+        // エンジン反映 (set_corrections / demote_frequency) は ENGINE thread_local の制約で
+        // **メインスレッド** でのみ行う。
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(store) = store {
+                with_engine_mut(|engine| engine.set_corrections(store));
+            }
+            // 打ち直しで「誤」とされた表層は Layer0 (頻度/追い越し) 側でも降格する。
+            // 訂正 (Layer2) で「正」を +300_000 するだけでは、間違って確定し続けて追い越し
+            // ブーストが訂正tier を超えて膨張した「誤」(実機 500k〜800k) に勝てないため
+            // (2026-11 メンテナ報告の悪循環ループ)。名指しした (読み, 誤) だけ boost を 0 に
+            // 戻すので、他の変換は不変。demote_frequency が内部で learning.json を保存する。
+            // idempotent (既に 0 なら no-op) なので毎 commit 呼んでも churn しない。
+            if !avoided.is_empty() {
+                with_engine_mut(|engine| {
+                    for (reading, surface) in &avoided {
+                        engine.demote_frequency(reading, surface);
+                    }
+                });
+            }
+            RELEARN_RUNNING.store(false, Ordering::SeqCst);
+        });
+    });
+}
+
+/// 確定後 relearn の **重い I/O + 純粋計算部分** (バックグラウンドスレッド実行用)。
+///
+/// `thread_local` には一切触れない (呼び出し側がメインで `obs_enabled` / `retype_events` を
+/// 採取して渡す)。observations.jsonl の read/parse・`extract_corrections`・肥大時の prune と
+/// ファイル書き戻しをここで行い、稼働エンジンへ set する `CorrectionStore` を返す。
+/// エンジンへの反映は呼び出し側がメインスレッドで行う。
+fn recompute_corrections_on_disk(
+    dir: &std::path::Path,
+    obs_enabled: bool,
+    retype_events: &[ObservationEvent],
+) -> Option<CorrectionStore> {
     let corrections_path = dir.join("corrections.toml");
 
     if obs_enabled {
         // 観察ログ ∪ 打ち直し から決定論的に再生成 (従来挙動に打ち直しを畳み込む)。
         let log = ObservationLog::new(true, dir.join("observations.jsonl"));
-        let Ok(events) = log.read_all() else {
-            return;
-        };
+        let events = log.read_all().ok()?;
         let mut all = events.clone();
         all.extend(retype_events.iter().cloned());
         let store = extract_corrections(&all, MIN_SEEN);
@@ -555,31 +611,16 @@ pub fn auto_relearn_after_commit() {
             }
         }
 
-        with_engine_mut(|engine| engine.set_corrections(store));
+        Some(store)
     } else {
         // 観察 OFF・打ち直しあり: 既存 corrections.toml (手編集/RELEARN結果) を尊重しつつ、
         // 打ち直し分だけ upsert する (手編集を壊さない)。
         let mut store = CorrectionStore::load(&corrections_path).unwrap_or_default();
-        for p in extract_corrections(&retype_events, MIN_SEEN).preferences {
+        for p in extract_corrections(retype_events, MIN_SEEN).preferences {
             store.upsert(p);
         }
         let _ = store.save(&corrections_path);
-        with_engine_mut(|engine| engine.set_corrections(store));
-    }
-
-    // 打ち直しで「誤」とされた表層は Layer0 (頻度/追い越し) 側でも降格する。
-    // 訂正 (Layer2) で「正」を +300_000 するだけでは、間違って確定し続けて追い越し
-    // ブーストが訂正tier を超えて膨張した「誤」(実機 500k〜800k) に勝てないため
-    // (2026-11 メンテナ報告の悪循環ループ)。名指しした (読み, 誤) だけ boost を 0 に
-    // 戻すので、他の変換は不変。demote_frequency が内部で learning.json を保存する。
-    // idempotent (既に 0 なら no-op) なので毎 commit 呼んでも churn しない。
-    let avoided = retype_avoided_pairs();
-    if !avoided.is_empty() {
-        with_engine_mut(|engine| {
-            for (reading, surface) in &avoided {
-                engine.demote_frequency(reading, surface);
-            }
-        });
+        Some(store)
     }
 }
 
