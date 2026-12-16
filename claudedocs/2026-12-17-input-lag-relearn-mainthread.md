@@ -58,11 +58,40 @@ cap=50 ですら勝者表層が 6 読みで変化し、2万件まで縮まない
 - **回帰ガード（CI 常時）**: `correction.rs::extract_corrections_stays_fast_on_large_log` — 5万イベントで `extract_corrections` が 2 秒未満であることを assert。閾値は実測(~15ms)に桁の余裕を取り CI で非 flaky。O(n²) 等の破滅的退行だけを捕える。
 - **計器（手動）**: `examples/bench_relearn.rs` / `bench_context.rs` / `bench_save.rs` を同梱。実機の学習ファイルに対し read/extract/save/走査のコストをいつでも実測できる。
 
+## 4.5 ③ 実装（PR #277・集計カウント store `CountStore`）
+
+#276 の bg 化は応急（UI フリーズは消えたが 27MB の read/CPU は残った）。恒久策として
+observations の relearn を**集計カウント store**へ移した。
+
+- **何を**: `extract_corrections` が内部で作る tally `読み→表層→(生回数,重み合計)` を
+  そのまま永続化する `CountStore`（`nuko-core/src/learning/count_store.rs`）。
+  **unique (読み,表層) ペア数で頭打ち＝有界**、回数は exact のまま。
+- **drift 防止**: `extract_corrections` は `CountStore::from_events().to_corrections()` に
+  **委譲**＝ fold ロジックの真実源は 1 つ。既存の extract テストが等価性を兼ねる。
+- **増分 read**: `ObservationLog::read_from(offset)`（捕捉長までに限定＝二重計上防止・
+  縮小時は先頭再読込）＋ `byte_len`。relearn（state.rs `recompute_corrections_on_disk` の
+  obs_enabled 分岐）は `counts.json`＋`counts.offset` を持ち、前回オフセット以降の新規分だけ
+  fold。初回（counts 不在）は offset=0 で全件を 1 度だけ移行（bg）。打ち直し(retype)は
+  **一時 clone にだけ**畳み込む（永続集計に混ぜると二重計上）。「忘れる」は counts を無効化。
+- **学習は数学的に同一**: 増分 fold == 全件 fold == `extract_corrections`
+  （`incremental_equals_bulk_fold` / `to_corrections_matches_extract_corrections` /
+  `read_from_returns_only_new_and_matches_full_fold` / `read_from_rereads_when_file_shrinks`）。
+- **実測（`bench_relearn`・実機 140,137 件）**:
+
+  | | 旧（全件 read+extract） | 新（CountStore 定常） |
+  |---|---|---|
+  | relearn/発火 | ≈ 244 ms | **≈ 2.5 ms（~100×）** |
+  | 導出 preferences | 5209 | 5209（一致） |
+  | サイズ指標 | 140,137 events | 40,300 ペアで有界 |
+
+  初回移行（1 回だけ）: 全件 read ≈ 200ms + fold 35ms（bg）。
+- **速度ガード**: `count_store.rs::to_corrections_stays_fast_on_many_pairs`（40k ペア<2s）。
+
 ## 5. 残（follow-up）
 
 - **②** 毎確定の `context_freq`/`learning` save を入力バースト末へ寄せる（12ms/確定の除去）。durability の窓（400ms）が増える設計判断なので別途。
-- **③** observations を集計カウント store へ再設計（有界・exact 保持）。移行＋テスト＋バックアップ必須。
-- ⚠️ 本PRは `state.rs` のスレッド挙動変更（controller.rs=IMK境界ではないので必須 smoke 対象外だが）。**実機 smoke（`./nuko-macos/scripts/smoke-test.sh` と、打鍵→一拍おいて重くないか）での確認を推奨**。
+- observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。将来 CountStore を真実源に observations 自体の有界化も可能。
+- ⚠️ #276/#277 とも `state.rs` の relearn 経路変更（controller.rs=IMK境界ではないので必須 smoke 対象外だが）。**実機 smoke（`./nuko-macos/scripts/smoke-test.sh` と、打鍵→重くないか＋学習が従来どおり効くか）での確認を推奨**。
 
 ## 6. 教訓
 
