@@ -224,7 +224,8 @@ raw イベントログは**単純明快だが肥大が宿命**（設計原則「
 
 - **応急（PR #276）**: relearn の read/parse/extract をバックグラウンドスレッドへ逃がし、エンジン反映だけメインへ戻す（UI フリーズ除去・学習不変）。だが**ログ自体は縮まない**（startup load と bg CPU は残る）。
 - **なぜ自動で縮められないか（実証）**: Layer 2 の恒等再生成を保つ prune は `Preference{weight,seen}` の**正確な回数**を要求するため、多用する preference 読みの commit を 1 件も削れない。per-(読み,表層) 末尾 cap は cap=50 でも勝者表層が 6 読み変化（= 学習破壊）。**raw ログはロスレス圧縮に耐えない**。
-- **恒久対策（未実装・§7）**: Layer 1 を「生イベント列」から **(読み, 表層, 文脈) ごとの集計カウント store** へ再設計する。weighted/seen を exact に保ったまま**有界**（unique ペア数で頭打ち）になり、relearn は差分 upsert で O(1) 近くになる。移行＋テスト＋バックアップ必須。dreaming (Layer 3) は集計からダイジェストを作れるので入力源としても成立する。
+- **恒久対策（実装済・PR #277）**: Layer 1 の relearn を「生イベント列の全件 fold」から **集計カウント store `CountStore`**（読み→表層→(生回数,重み合計)）へ移した。weighted/seen を exact に保ったまま**有界**（unique (読み,表層) ペア数で頭打ち）。`extract_corrections` は `CountStore` へ委譲＝ fold の真実源は 1 つ。relearn は `counts.json` を前回オフセット以降の新規分だけ増分 fold し、選好を集計から導出する（27MB 全件 read が消える）。実測 relearn **244ms→2.5ms**、学習は数学的に同一（増分 fold == 全件 fold、テストで pin）。observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。
+  - 補足（否定された旧案）: raw ログのロスレス自動圧縮は不可と実証（per-(読み,表層) cap=50 でも勝者表層が変化）。「縮める」でなく「集計へ移す」が正解だった。
 
 ### Layer 2: 訂正・選好 `corrections.toml` (人間可読・編集可)
 
@@ -386,7 +387,7 @@ flowchart TD
 - **③ 誤学習の降格**: count 拮抗時に間違い側を下げる決定的機構（count 上限／対数スケール／打ち直しでデクリメント）。`そこ(×27)` を `底(×28)` に勝たせたい等。過度な一般化で常用語を壊さない範囲で（→ over-generalization の教訓）。**打ち直しがある場合はこの降格を [打ち直し訂正メカニズム](RETYPE_CORRECTION.md) が担う**（誤を同読み・別表層で打ち直すと正が訂正 bias で決定的に 1 位。PR #211）。count 拮抗のうち「打ち直しが無い」ケースだけが残件。
 - **文脈学習（#228/A, 実装済）**: 前文節の表層で選好を切替える。独立ストア `context_freq.json`
   （`FrequencyEntry::context_hash` でなく）で実装。詳細は §2.5。残: flat 経路・prev を読みに拡張・後続語。
-- **Layer 1 の有界化（性能・2026-12-17）**: observations.jsonl を「生イベント列」から **(読み,表層,文脈) 集計カウント store** へ再設計する（exact 保持のまま有界・relearn を差分 upsert へ）。raw ログは多用下でロスレス自動圧縮が不可能と実証済（§2 Layer 1）。応急の bg 化は PR #276、詳細 `claudedocs/2026-12-17-input-lag-relearn-mainthread.md`。併せて毎確定の `context_freq`/`learning` save（~12ms）を入力バースト末へ寄せる（durability 設計判断）。
+- **Layer 1 の有界化（性能・2026-12-17・実装済 PR #277）**: relearn を集計カウント store `CountStore`（§2 Layer 1）へ移し、exact 保持のまま有界・増分 fold 化（**244ms→2.5ms**）。応急の bg 化は PR #276。詳細 `claudedocs/2026-12-17-input-lag-relearn-mainthread.md`。**残**: ② 毎確定の `context_freq`/`learning` save（~12ms）を入力バースト末へ寄せる（durability 設計判断）。将来 CountStore を真実源に observations.jsonl 自体の有界化も可能。
 
 ## 参照
 - 具体メカニズム: [`RETYPE_CORRECTION.md`](RETYPE_CORRECTION.md)（打ち直し訂正・検証手順つき）

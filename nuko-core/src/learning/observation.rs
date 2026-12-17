@@ -208,6 +208,56 @@ impl ObservationLog {
         Ok(out)
     }
 
+    /// ログの現在のバイト長を返す(増分読みのオフセット管理用)。ファイルが無ければ 0。
+    pub fn byte_len(&self) -> Result<u64> {
+        let Some(path) = &self.path else {
+            return Ok(0);
+        };
+        match std::fs::metadata(path) {
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// バイトオフセット `offset` **以降**に追記された分だけを読む(増分 fold 用)。
+    ///
+    /// 返り値は `(新規イベント列, 新しいオフセット = 現在のファイル長)`。append-only の
+    /// ログを毎回全部読み直さず、前回からの差分だけを `CountStore` に足すために使う
+    /// (27MB の read を消す。PR #276 follow-up)。
+    ///
+    /// ファイルが縮んでいる (現在長 < `offset`、= rewrite/clear が走った) 場合は先頭から
+    /// 読み直す (= 全件再 fold のシグナルとして呼び出し側が offset=0 相当に扱える)。
+    /// `enabled` に関わらずファイルがあれば読む (読み取りは opt-in と無関係)。
+    pub fn read_from(&self, offset: u64) -> Result<(Vec<ObservationEvent>, u64)> {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+        let Some(path) = &self.path else {
+            return Ok((Vec::new(), 0));
+        };
+        if !path.exists() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        // ファイルが縮んだ (rewrite/clear) → 先頭から全部読む。
+        let start = if offset > len { 0 } else { offset };
+        file.seek(SeekFrom::Start(start))?;
+        // 捕捉した len までに限定して読む: 読み取り中に追記が来ても取り込まず、
+        // 返す新オフセット (= len) と実際に読んだ範囲を一致させる (二重計上の防止)。
+        let reader = BufReader::new(file.take(len.saturating_sub(start)));
+        let mut out = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<ObservationEvent>(&line) {
+                out.push(ev);
+            }
+        }
+        Ok((out, len))
+    }
+
     /// 記録件数(透明性 UI 用)。
     pub fn count(&self) -> Result<usize> {
         Ok(self.read_all()?.len())
@@ -388,6 +438,57 @@ mod tests {
         let after = log.read_all().unwrap();
         assert_eq!(after.len(), 1, "★ いって が消えて あす だけ残る");
         assert_eq!(after[0].reading(), "あす");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 増分読み: 前回オフセット以降だけ返し、全件 fold と同じ集計になる。
+    #[test]
+    fn read_from_returns_only_new_and_matches_full_fold() {
+        use crate::learning::CountStore;
+        let path = tmp_path("read-from");
+        let _ = std::fs::remove_file(&path);
+        let log = ObservationLog::new(true, &path);
+        log.record(&ObservationEvent::commit("ほう", "方")).unwrap();
+        log.record(&ObservationEvent::commit("ほう", "方")).unwrap();
+
+        // 1 回目: 先頭から全部。
+        let (first, off1) = log.read_from(0).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(off1, log.byte_len().unwrap());
+
+        // さらに追記 → オフセット以降だけ返る。
+        log.record(&ObservationEvent::commit("よう", "様")).unwrap();
+        let (delta, off2) = log.read_from(off1).unwrap();
+        assert_eq!(delta.len(), 1, "新規 1 件だけ");
+        assert_eq!(delta[0].reading(), "よう");
+        assert!(off2 > off1);
+
+        // 増分で積んだ CountStore == 全件 fold。
+        let mut incremental = CountStore::from_events(&first);
+        for ev in &delta {
+            incremental.record_event(ev);
+        }
+        let full = CountStore::from_events(&log.read_all().unwrap());
+        assert_eq!(incremental, full, "増分 fold == 全件 fold");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ファイルが縮んだ (rewrite/clear) ら、offset を無視して先頭から読み直す。
+    #[test]
+    fn read_from_rereads_when_file_shrinks() {
+        let path = tmp_path("read-from-shrink");
+        let _ = std::fs::remove_file(&path);
+        let log = ObservationLog::new(true, &path);
+        for _ in 0..5 {
+            log.record(&ObservationEvent::commit("ほう", "方")).unwrap();
+        }
+        let big_offset = log.byte_len().unwrap();
+        // 1 件だけに書き直す (= 縮む)。
+        log.rewrite(&[ObservationEvent::commit("よう", "様")])
+            .unwrap();
+        let (evs, _) = log.read_from(big_offset).unwrap();
+        assert_eq!(evs.len(), 1, "縮んだら先頭から読み直し");
+        assert_eq!(evs[0].reading(), "よう");
         let _ = std::fs::remove_file(&path);
     }
 

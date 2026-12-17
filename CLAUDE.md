@@ -329,15 +329,18 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 - **残（別PR）**: ①モード選択UI＋`LearningStrength`永続化 ②Shift+Enter=教える/Ctrl+Enter=降格（controller.rs＝**smoke必須**）③←→スコア増減（文節移動と衝突、文脈分離要）④手動スコア調整 ⑤全イベントログ化（**肥大注意**＝#152 prune踏襲）⑥平仮名ライブ変換。
 - 設計思想・ロードマップは [`docs/LEARNING_ARCHITECTURE.md`](docs/LEARNING_ARCHITECTURE.md)（§追い越しの暴走→王冠モデル）を正とする。
 
-### 落とし穴: 確定後 relearn は重い同期処理 → background 実行・observations 肥大はロスレス圧縮不可（PR #276）
+### 落とし穴: 確定後 relearn は重い同期処理 → background（#276）→ 集計カウント store で有界化（#277）
 
 「すごく重い・カクカク」の主因は、確定後 relearn（`auto_relearn_after_commit`）が **observations.jsonl を毎回メインスレッドで全 read+parse → `extract_corrections`**（実機 27MB/14万件で **実測 ~228ms**）していたこと。推測（「文脈学習の O(n) 走査が重い」）は実測 0.04ms で棄却 → 計器で真因に到達。
 
-- **直し**: 重い I/O+計算を `std::thread::spawn` で bg 実行 → `dispatch2::DispatchQueue::main()` で戻って `set_corrections`/`demote_frequency` だけ反映（dreaming の `start_ai_dreaming_async` と同型）。`RELEARN_RUNNING: AtomicBool` で多重発火抑止。**学習の内容・ランキングは完全不変**（スレッドだけ変える）。bg へ渡す入力（`obs_enabled`/`retype_events`/`avoided`）は thread_local なので**メインで採取してから** spawn。
-- **observations 肥大は自動では安全に直せない**（実証）: 恒等ガード `extract_corrections(pruned)==store` は `Preference{weight,seen}` の**正確な回数**を要求 → preference 読みの commit を 1 件も削れず多用語ほど肥大。per-(読み,表層) 末尾 cap を実データで試すと cap=50 でも勝者表層が 6 読み変化（regression）。raw イベントログは多用下でロスレス圧縮に耐えない。恒久対策は「raw→(読み,表層,文脈)集計カウント store」への**データモデル再設計（別PR・移行＋テスト＋backup 必須）**。
-- **速度をテストに**: 回帰ガード `correction.rs::extract_corrections_stays_fast_on_large_log`（5万件で extract<2s・CI 非flaky）＋ 手動計器 `nuko-core/examples/bench_{relearn,context,save}.rs`。
-- 残 follow-up: ② 毎確定の `context_freq`/`learning` save（~12ms/確定）を入力バースト末へ寄せる（durability 設計判断）。③ 集計カウント store 再設計。
-- ⚠️ `state.rs` のスレッド挙動変更。**実機 smoke 推奨**（打鍵→一拍おいて重くないか。`./nuko-macos/scripts/smoke-test.sh`）。詳細は [`claudedocs/2026-12-17-input-lag-relearn-mainthread.md`](claudedocs/2026-12-17-input-lag-relearn-mainthread.md)。
+- **#276（応急・background 化）**: 重い I/O+計算を `std::thread::spawn` で bg 実行 → `dispatch2::DispatchQueue::main()` で戻って `set_corrections`/`demote_frequency` だけ反映（dreaming の `start_ai_dreaming_async` と同型）。`RELEARN_RUNNING: AtomicBool` で多重発火抑止。bg へ渡す入力（`obs_enabled`/`retype_events`/`avoided`）は thread_local なので**メインで採取してから** spawn。UI フリーズは消えたが**ログは縮まず** read/CPU は残った。
+- **#277（恒久・集計カウント store `CountStore`）**: `extract_corrections` が内部で作る tally `読み→表層→(生回数,重み合計)` を**そのまま永続化**（`counts.json`）。確定回数でなく **unique (読み,表層) ペア数で頭打ち＝有界**、回数は **exact のまま**。relearn は前回オフセット（`counts.offset`）以降の**新規分だけ** `ObservationLog::read_from` で読み増分 fold → 集計から導出（27MB 全件 read が消える）。初回だけ offset=0 で全件移行（bg）。「忘れる」操作は counts を無効化（復活防止）。
+  - **drift 防止**: `extract_corrections` は `CountStore` へ**委譲**＝ fold ロジックの真実源は 1 つ。既存 extract テストが等価性を兼ねる（二重実装なし）。
+  - **学習は数学的に同一**: 増分 fold == 全件 fold（`incremental_equals_bulk_fold` / `to_corrections_matches_extract_corrections` / `read_from_*` で pin）。実測（`bench_relearn`・実機 14万件）**244ms → 2.5ms（~100×）**、選好数 5209 で旧新一致、counts 40k ペアで有界。
+- **（#277 で否定された旧案の記録）** raw ログのロスレス自動圧縮は不可と実証済（恒等ガードが `Preference{weight,seen}` の正確な回数を要求し、per-(読み,表層) cap=50 でも勝者表層が 6 読み変化）。= 「縮めず、集計へ移す」が正解だった。
+- **速度をテストに**: `correction.rs::extract_corrections_stays_fast_on_large_log`（委譲で CountStore も検証）＋ `count_store.rs::to_corrections_stays_fast_on_many_pairs`（40k ペア<2s）＋ 手動計器 `nuko-core/examples/bench_{relearn,context,save}.rs`。
+- 残 follow-up: ② 毎確定の `context_freq`/`learning` save（~12ms/確定）を入力バースト末へ寄せる（durability 設計判断）。observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。
+- ⚠️ `state.rs` の relearn 経路変更。**実機 smoke 推奨**（打鍵→重くないか＋学習が従来どおり効くか。`./nuko-macos/scripts/smoke-test.sh`）。詳細は [`claudedocs/2026-12-17-input-lag-relearn-mainthread.md`](claudedocs/2026-12-17-input-lag-relearn-mainthread.md)。
 
 ### 設計思想: 学習4層 ↔ 心の構造（意識/個人的無意識/集合的無意識/超意識）
 
