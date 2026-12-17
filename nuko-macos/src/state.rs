@@ -689,8 +689,24 @@ pub fn schedule_auto_relearn() {
     let _ = dispatch2::DispatchQueue::main().after(when, move || {
         // バースト中に後続の確定が来て世代が進んでいたら skip (最後の確定だけ実行)。
         if RELEARN_GEN.with(Cell::get) == generation {
+            // ② 遅延していた learning.json / context_freq.json を idle 時にまとめて save。
+            // メインスレッドだが「最後の確定から 400ms」= ユーザーは打鍵していないので無感。
+            flush_pending_learning_saves();
             auto_relearn_after_commit();
         }
+    });
+}
+
+/// 遅延していた永続化 save (learning / context_freq) を書き出す (②)。
+///
+/// [`build_engine`] が `set_defer_persistent_saves(true)` にしているため、確定時の
+/// `learning.json`(~12ms) / `context_freq.json`(実機 4.8MB) write はホットパスで行われず
+/// 未保存 (dirty) のまま溜まる。入力バーストが [`RELEARN_DEBOUNCE_MS`] 途切れた idle 時に
+/// これを 1 回呼んでまとめて flush する ([`schedule_auto_relearn`] の debounce closure から)。
+/// クラッシュ時に失う学習は最大でも直近バースト分 (idle 400ms 未満) に限られる。
+pub fn flush_pending_learning_saves() {
+    with_engine_mut(|engine| {
+        engine.flush_pending_saves();
     });
 }
 
@@ -750,6 +766,10 @@ fn build_engine() -> nuko_core::error::Result<ConversionEngine> {
     setup_context_freq(&mut engine);
     engine.set_kyujitai_mode(kyujitai_enabled());
     engine.set_learning_strength(learning_mode());
+    // 永続化 save を入力バースト末尾へ遅延 (②)。毎確定の learning.json(~12ms) /
+    // context_freq.json(実機 4.8MB) write をホットパスから外し、flush_pending_learning_saves()
+    // が debounce 後の idle 時にまとめて save する。
+    engine.set_defer_persistent_saves(true);
     Ok(engine)
 }
 
@@ -763,6 +783,7 @@ fn build_engine() -> nuko_core::error::Result<ConversionEngine> {
     setup_context_freq(&mut engine);
     engine.set_kyujitai_mode(kyujitai_enabled());
     engine.set_learning_strength(learning_mode());
+    engine.set_defer_persistent_saves(true);
     Ok(engine)
 }
 

@@ -12,7 +12,8 @@
   3. observations.jsonl が上限(2万件)を無視して **14万件（7倍）に肥大** → ①が線形に悪化。
 - **無罪だったもの**: `context_freq`(3.3万件)の線形走査は **0.041ms/回** = 無視できる（最初の仮説「O(n) 走査が重い」は実測で棄却）。
 - **本PRの修正（①）**: relearn の重い I/O+計算を `std::thread::spawn` でバックグラウンド実行し、`dispatch2` でメインに戻って `set_corrections`/`demote_frequency` だけ反映（dreaming と同型パターン）。UI フリーズ除去。**corrections の内容・ランキングは完全不変**。
-- **③は自動では安全に直せないと実証**（下記 §3）→ データモデル再設計の別PR。②も別途（durability 設計判断）。
+- **③は自動では安全に直せないと実証**（下記 §3）→ データモデル再設計（#277 `CountStore`、§4.5）。
+- **②（#278・§5）完了**: 毎確定の save（実測 context_freq 12.0ms + learning 4.3ms = **16.3ms/確定**）を idle（400ms debounce 後）へ遅延。durability の窓は最大 400ms。既定 OFF で CLI/テストは不変。
 
 ## 1. 計測（全て実データ・`--release`）
 
@@ -87,13 +88,43 @@ observations の relearn を**集計カウント store**へ移した。
   初回移行（1 回だけ）: 全件 read ≈ 200ms + fold 35ms（bg）。
 - **速度ガード**: `count_store.rs::to_corrections_stays_fast_on_many_pairs`（40k ペア<2s）。
 
-## 5. 残（follow-up）
+## 5. ②（#278）毎確定 save を idle へ遅延
 
-- **②** 毎確定の `context_freq`/`learning` save を入力バースト末へ寄せる（12ms/確定の除去）。durability の窓（400ms）が増える設計判断なので別途。
+#277 で relearn は 2.5ms まで下がったが、`engine.commit` 自体がまだ毎確定で
+`context_freq.save` ＋ `learning.save` を**同期実行**していた。これをホットパスから外す。
+
+- **実測コスト（`bench_save`・実データ 33,015 エントリ）**:
+
+  | save | 時間 | サイズ |
+  |---|---|---|
+  | context_freq.save | 12.0 ms | 4.7 MB |
+  | learning.save | 4.3 ms | 1.9 MB |
+  | **合計（1 確定から除去）** | **16.3 ms** | 6.6 MB |
+
+  （CLAUDE.md の旧メモは「learning ~12ms」と記していたが、実測では context_freq が 12ms、
+  learning は 4.3ms。合計 16.3ms が正しい数値。）
+
+- **仕組み**: `ConversionEngine` に `DeferredSaves{enabled, context_freq_dirty}`。
+  `set_defer_persistent_saves(true)`（macOS 版 `build_engine`）だと commit は**即 save せず
+  dirty を立てるだけ**で in-memory 更新のみ。確定バーストが `RELEARN_DEBOUNCE_MS`(400ms)
+  途切れた idle 時に `flush_pending_saves()` を 1 回呼んでまとめて書く
+  （`schedule_auto_relearn` の debounce closure に相乗り＝#276 の既存フックを再利用）。
+  learning は `LearningManager::is_dirty()`、context_freq は engine 側 dirty を真実源に。
+- **durability トレードオフ**: クラッシュで失う学習は**最大でも直近バースト分（idle 400ms 未満）**。
+  in-memory は即更新なので「選んだら次から上位」は従来どおり効く。
+  `commit_teach`/`demote`/「忘れる」は低頻度なので従来どおり同期 save（durability 不変）。
+- **既定 OFF で不変**: CLI/テストは defer OFF＝従来どおり commit で即 save。
+  pin = `deferred_saves_skip_hot_path_until_flush` / `immediate_mode_saves_on_commit`。
+- **flush を呼ばない commit 経路**（記号 seed・候補表示中の確定）は、直後の通常確定
+  （`do_commit`→`schedule_auto_relearn`）が flush するので orphan にならない。フォーカス喪失
+  （`deactivateServer:`→`do_commit`）も flush 経路に乗る。
+
+## 6. 残（follow-up）
+
 - observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。将来 CountStore を真実源に observations 自体の有界化も可能。
-- ⚠️ #276/#277 とも `state.rs` の relearn 経路変更（controller.rs=IMK境界ではないので必須 smoke 対象外だが）。**実機 smoke（`./nuko-macos/scripts/smoke-test.sh` と、打鍵→重くないか＋学習が従来どおり効くか）での確認を推奨**。
+- ⚠️ #276/#277/#278 とも `state.rs` の relearn / save 経路変更（controller.rs=IMK境界ではないので必須 smoke 対象外だが）。**実機 smoke（`./nuko-macos/scripts/smoke-test.sh` と、打鍵→重くないか＋学習が従来どおり効くか）での確認を推奨**。
 
-## 6. 教訓
+## 7. 教訓
 
 - 「重い」は推測でなく**計器で切り分ける**。最初の O(n)-走査仮説は実測 0.04ms で棄却できた（228ms の真因に辿り着けた）。
 - **ログ全件ログ化は肥大が宿命**（CLAUDE.md「全イベントログ化=肥大注意」が的中）。恒久対策はデータモデル側。自動間引きは「学習を変えない」と両立しないと実証。

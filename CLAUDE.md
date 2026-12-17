@@ -329,7 +329,7 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 - **残（別PR）**: ①モード選択UI＋`LearningStrength`永続化 ②Shift+Enter=教える/Ctrl+Enter=降格（controller.rs＝**smoke必須**）③←→スコア増減（文節移動と衝突、文脈分離要）④手動スコア調整 ⑤全イベントログ化（**肥大注意**＝#152 prune踏襲）⑥平仮名ライブ変換。
 - 設計思想・ロードマップは [`docs/LEARNING_ARCHITECTURE.md`](docs/LEARNING_ARCHITECTURE.md)（§追い越しの暴走→王冠モデル）を正とする。
 
-### 落とし穴: 確定後 relearn は重い同期処理 → background（#276）→ 集計カウント store で有界化（#277）
+### 落とし穴: 確定後 relearn は重い同期処理 → background（#276）→ 集計カウント store で有界化（#277）→ 毎確定 save を idle へ遅延（#278/②）
 
 「すごく重い・カクカク」の主因は、確定後 relearn（`auto_relearn_after_commit`）が **observations.jsonl を毎回メインスレッドで全 read+parse → `extract_corrections`**（実機 27MB/14万件で **実測 ~228ms**）していたこと。推測（「文脈学習の O(n) 走査が重い」）は実測 0.04ms で棄却 → 計器で真因に到達。
 
@@ -338,9 +338,13 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
   - **drift 防止**: `extract_corrections` は `CountStore` へ**委譲**＝ fold ロジックの真実源は 1 つ。既存 extract テストが等価性を兼ねる（二重実装なし）。
   - **学習は数学的に同一**: 増分 fold == 全件 fold（`incremental_equals_bulk_fold` / `to_corrections_matches_extract_corrections` / `read_from_*` で pin）。実測（`bench_relearn`・実機 14万件）**244ms → 2.5ms（~100×）**、選好数 5209 で旧新一致、counts 40k ペアで有界。
 - **（#277 で否定された旧案の記録）** raw ログのロスレス自動圧縮は不可と実証済（恒等ガードが `Preference{weight,seen}` の正確な回数を要求し、per-(読み,表層) cap=50 でも勝者表層が 6 読み変化）。= 「縮めず、集計へ移す」が正解だった。
-- **速度をテストに**: `correction.rs::extract_corrections_stays_fast_on_large_log`（委譲で CountStore も検証）＋ `count_store.rs::to_corrections_stays_fast_on_many_pairs`（40k ペア<2s）＋ 手動計器 `nuko-core/examples/bench_{relearn,context,save}.rs`。
-- 残 follow-up: ② 毎確定の `context_freq`/`learning` save（~12ms/確定）を入力バースト末へ寄せる（durability 設計判断）。observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。
-- ⚠️ `state.rs` の relearn 経路変更。**実機 smoke 推奨**（打鍵→重くないか＋学習が従来どおり効くか。`./nuko-macos/scripts/smoke-test.sh`）。詳細は [`claudedocs/2026-12-17-input-lag-relearn-mainthread.md`](claudedocs/2026-12-17-input-lag-relearn-mainthread.md)。
+- **#278（②・毎確定 save を idle へ遅延）**: `engine.commit` が毎確定で同期実行していた `context_freq.save`（実機 4.7MB）＋`learning.save`（1.9MB）を**ホットパスから外す**。実測 **context_freq 12.0ms ＋ learning 4.3ms ＝ 16.3ms/確定**（`bench_save`・実データ 33015 エントリ）。
+  - **仕組み**: `ConversionEngine` に `DeferredSaves{enabled, context_freq_dirty}` を持ち、`set_defer_persistent_saves(true)`（macOS 版が build_engine で ON）だと commit は**即 save せず dirty を立てるだけ**。確定バーストが `RELEARN_DEBOUNCE_MS`(400ms) 途切れた idle 時に `flush_pending_saves()` を 1 回呼んでまとめて書く（`schedule_auto_relearn` の debounce closure から＝#276 の仕組みに相乗り）。learning は既存の `LearningManager::is_dirty()` を真実源に、context_freq は engine 側 dirty を使う。
+  - **durability トレードオフ**: クラッシュで失う学習は**最大でも直近バースト分（idle 400ms 未満）**。in-memory は即更新なので「選んだら次から上位」は従来どおり効く（save はあくまで永続化）。`commit_teach`/`demote`/「忘れる」は低頻度なので従来どおり同期 save（durability 不変）。
+  - **既定 OFF で不変**: CLI / テストは `defer` OFF なので commit で即 save（従来どおり）。end-to-end pin = `deferred_saves_skip_hot_path_until_flush` / `immediate_mode_saves_on_commit`。
+- **速度をテストに**: `correction.rs::extract_corrections_stays_fast_on_large_log`（委譲で CountStore も検証）＋ `count_store.rs::to_corrections_stays_fast_on_many_pairs`（40k ペア<2s）＋ 手動計器 `nuko-core/examples/bench_{relearn,context,save}.rs`（`bench_save` は #278 で learning.save も計測するよう拡張）。
+- observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。
+- ⚠️ `state.rs` の relearn / save 経路変更（#276-#278）。**実機 smoke 推奨**（打鍵→重くないか＋学習が従来どおり効くか。`./nuko-macos/scripts/smoke-test.sh`）。詳細は [`claudedocs/2026-12-17-input-lag-relearn-mainthread.md`](claudedocs/2026-12-17-input-lag-relearn-mainthread.md)。
 
 ### 設計思想: 学習4層 ↔ 心の構造（意識/個人的無意識/集合的無意識/超意識）
 

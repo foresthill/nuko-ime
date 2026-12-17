@@ -705,6 +705,23 @@ pub struct ConversionEngine {
     /// タイポ許容 (ⓐ)。ON なら最上位が疑似語の読みについて編集距離1の近傍で実語を探し、
     /// 見つかれば 1 位へ昇格する。既定 OFF (= opt-in・完全無変化)。
     typo_tolerance: bool,
+    /// 永続化 save の遅延状態 (② / 2026-12-17)。
+    deferred_saves: DeferredSaves,
+}
+
+/// 永続化 save を**入力バースト末尾へ遅延**する状態 (② / 2026-12-17)。
+///
+/// `enabled` が ON だと `commit` は `learning.json` / `context_freq.json`(実機 4.8MB) の
+/// write を**その場で行わず**、in-memory だけ更新して [`ConversionEngine::flush_pending_saves`]
+/// に委ねる。macOS 版が起動時に ON にし、確定バーストが途切れた idle 時に 1 回 flush する
+/// (毎確定 ~12ms + 4.8MB serialize をホットパスから外す = 「重い・カクカク」の残り)。
+/// CLI / テストは既定 OFF なので従来どおり commit で即 save (durability 不変)。
+#[derive(Debug, Default)]
+struct DeferredSaves {
+    /// save を入力バースト末尾へ遅延するか。既定 OFF。
+    enabled: bool,
+    /// `context_freq` に未保存の record があるか。flush で save→false。
+    context_freq_dirty: bool,
 }
 
 impl ConversionEngine {
@@ -728,6 +745,7 @@ impl ConversionEngine {
             context_freq_path: None,
             kyujitai_mode: false,
             typo_tolerance: false,
+            deferred_saves: DeferredSaves::default(),
         })
     }
 
@@ -769,6 +787,7 @@ impl ConversionEngine {
             context_freq_path: None,
             kyujitai_mode: false,
             typo_tolerance: false,
+            deferred_saves: DeferredSaves::default(),
         })
     }
 
@@ -1940,7 +1959,11 @@ impl ConversionEngine {
         if let Some(prev) = context.prev_words.last() {
             self.context_freq
                 .record(&candidate.reading, &candidate.surface, prev);
-            if let Some(path) = &self.context_freq_path {
+            // 遅延 save モードでは dirty を立てるだけ (4.8MB serialize をホットパスから外す)。
+            // flush_pending_saves がバースト末尾にまとめて save する。
+            if self.deferred_saves.enabled {
+                self.deferred_saves.context_freq_dirty = true;
+            } else if let Some(path) = &self.context_freq_path {
                 if let Err(e) = self.context_freq.save(path) {
                     tracing::warn!(error = %e, "context_freq.json の保存に失敗");
                 }
@@ -1975,12 +1998,62 @@ impl ConversionEngine {
 
         // 学習データの永続化が設定されていれば自動 save。失敗は warn にとどめ
         // commit 自体は成功扱い (= 学習はメモリには載った)。
-        if self.learning.has_path() {
+        // 遅延 save モードでは save せず is_dirty のまま残し、flush_pending_saves に委ねる
+        // (record() が既に dirty を立てている。~12ms/確定をホットパスから外す = ②)。
+        if !self.deferred_saves.enabled && self.learning.has_path() {
             if let Err(e) = self.learning.save() {
                 tracing::warn!(error = %e, "学習データ save 失敗 (in-memory のみ保持)");
             }
         }
         Ok(())
+    }
+
+    /// 永続化 save を入力バースト末尾へ遅延するモードを設定する (② / 2026-12-17)。
+    ///
+    /// ON にすると `commit` は `learning.json` / `context_freq.json` を即 save せず、
+    /// [`Self::flush_pending_saves`] を呼ぶまで in-memory に保持する。macOS 版が起動時に
+    /// ON にし、確定バーストが途切れた idle 時 (debounce) に flush する。
+    pub fn set_defer_persistent_saves(&mut self, on: bool) {
+        self.deferred_saves.enabled = on;
+    }
+
+    /// 遅延していた永続化 save (learning / context_freq) をまとめて書き出す (②)。
+    ///
+    /// 入力バーストが途切れた idle 時に 1 回だけ呼ぶ想定。未保存 (dirty) のものだけ save し、
+    /// 保存先が未設定なら skip する。失敗しても次の flush で再試行できるよう dirty は
+    /// save 成功時のみ下ろす。遅延モードでない場合も (呼ばれれば) dirty を書き出す。
+    ///
+    /// 戻り値: 実際に 1 つ以上 save したら `true`。
+    pub fn flush_pending_saves(&mut self) -> bool {
+        let mut flushed = false;
+        if self.learning.has_path() && self.learning.is_dirty() {
+            match self.learning.save() {
+                Ok(()) => flushed = true,
+                Err(e) => tracing::warn!(error = %e, "学習データ flush save 失敗 (in-memory のみ)"),
+            }
+        }
+        if self.deferred_saves.context_freq_dirty {
+            if let Some(path) = &self.context_freq_path {
+                match self.context_freq.save(path) {
+                    Ok(()) => {
+                        self.deferred_saves.context_freq_dirty = false;
+                        flushed = true;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "context_freq.json flush save 失敗"),
+                }
+            } else {
+                // 保存先が無ければ dirty を抱えても無意味なので下ろす。
+                self.deferred_saves.context_freq_dirty = false;
+            }
+        }
+        flushed
+    }
+
+    /// 遅延 save モードで未保存の永続化データがあるか (テスト/診断用)。
+    #[must_use]
+    pub fn has_pending_saves(&self) -> bool {
+        self.deferred_saves.context_freq_dirty
+            || (self.learning.has_path() && self.learning.is_dirty())
     }
 
     /// 学習モード (= `LearningStrength`) を設定する。
@@ -3394,6 +3467,89 @@ mod tests {
             neko.iter().any(|c| c.surface == "猫2"),
             "datetime でない読みの学習は維持される (ガードが広すぎない)"
         );
+    }
+
+    /// ★ ② 遅延 save: `set_defer_persistent_saves(true)` だと commit は learning.json /
+    /// context_freq.json を即書きせず、`flush_pending_saves` で初めてディスクに出る。
+    #[test]
+    fn deferred_saves_skip_hot_path_until_flush() {
+        let dir = std::env::temp_dir().join(format!("nuko_defer_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let learning_path = dir.join("learning.json");
+        let ctx_path = dir.join("context_freq.json");
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(&ctx_path);
+
+        let mut engine = ConversionEngine::new().unwrap();
+        engine.set_learning_path(&learning_path).unwrap();
+        engine.load_context_freq(&ctx_path).unwrap();
+        engine.set_defer_persistent_saves(true);
+
+        // 直前文節があれば context_freq も record される。
+        let mut ctx = ConversionContext::new();
+        ctx.push_prev_word("私");
+        let cand = Candidate::new("名前", "なまえ");
+        engine.commit(&cand, &ctx).unwrap();
+
+        // 遅延モード: in-memory には載るがディスクは未更新。
+        assert!(
+            engine.has_pending_saves(),
+            "commit 後は未保存 (dirty) が残る"
+        );
+        assert!(
+            !learning_path.exists(),
+            "learning.json は commit では書かれない (遅延)"
+        );
+        assert!(
+            !ctx_path.exists(),
+            "context_freq.json は commit では書かれない (遅延)"
+        );
+
+        // flush で初めて両方書き出される。
+        assert!(engine.flush_pending_saves(), "flush で 1 つ以上 save");
+        assert!(!engine.has_pending_saves(), "flush 後は pending なし");
+        assert!(learning_path.exists(), "flush で learning.json が出る");
+        assert!(ctx_path.exists(), "flush で context_freq.json が出る");
+
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(&ctx_path);
+    }
+
+    /// ★ 既定 (遅延 OFF) は従来どおり commit でその場 save する (durability 不変)。
+    #[test]
+    fn immediate_mode_saves_on_commit() {
+        let dir = std::env::temp_dir().join(format!("nuko_immediate_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let learning_path = dir.join("learning.json");
+        let ctx_path = dir.join("context_freq.json");
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(&ctx_path);
+
+        let mut engine = ConversionEngine::new().unwrap();
+        engine.set_learning_path(&learning_path).unwrap();
+        engine.load_context_freq(&ctx_path).unwrap();
+        // defer は既定 OFF。
+
+        let mut ctx = ConversionContext::new();
+        ctx.push_prev_word("私");
+        let cand = Candidate::new("名前", "なまえ");
+        engine.commit(&cand, &ctx).unwrap();
+
+        assert!(
+            learning_path.exists(),
+            "既定モードは commit で learning.json を書く"
+        );
+        assert!(
+            ctx_path.exists(),
+            "既定モードは commit で context_freq.json を書く"
+        );
+        assert!(
+            !engine.has_pending_saves(),
+            "即 save 済みなので pending は無い"
+        );
+
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(&ctx_path);
     }
 
     /// ★ 王冠モード (既定) の commit→convert end-to-end 検証。
