@@ -262,6 +262,15 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 - 「年 vs 円」は数の大小で素直に逆転しない（三年/六年/百年 は年が本命・千年も曖昧）ので**一律 円>年 は危険**＝万スケール限定が肝。
 - 計器 `eval/numcounter.tsv`（[owner] 確認＋[guard]）で **Top-1 50%→100%**。既存 eval に `まんねん` 終わりの読みは 0 件＝golden/golden_seg/homophone は構造的に no-op（悪化ゼロ）。
 
+### 落とし穴: 規則クラス後処理は「手動スコア調整(#228)で触った表層」を上書きするな（#279・2026-12-17）
+
+手動スコア調整（⌥←→, #228）は「全学習帯より強い明示操作」（`MANUAL_SCORE_MAX` ±2,000,000）。なのに **規則クラス後処理が manual apply の後に走り、ユーザーが上げた候補を潰していた**バグ（実機報告「飢餓 と 気が が同時にスコアが変わる」）。
+
+- 真因（**推測でなく `nuko convert きが --personal` を計器化した段階実測**で特定）: `engine.rs::demote_low_quality_splits`（#232 低品質分割の相対降格）が、ユーザーが ⌥→ で上げた分割候補「気が」を低品質分割とみなし、単一語 anchor「飢餓」の **anchor-1** へ降格。手動ブースト(+100000)が消え、さらに降格先が anchor に連動するので **飢餓を ⌥← すると気がも一緒に下がる**（＝「同時に変わる」の正体）。
+- 根治: `demote_low_quality_splits` に `protected`（ユーザーが bias≠0 で触った表層＝`manual_protected_surfaces`）を渡し **降格対象から外す**。flat / segmented **両経路**に配線（#178/#184 の両経路トラップ）。
+- 一般則: **manual apply の後ろに新しい規則クラス後処理を足すときは、必ず protected（手動で触った表層）を除外する**。manscale #274 が `MANSCALE_LEARNING_FLOOR` 以上を据え置くのと同じ「明示操作・学習帯は規則で壊さない」思想。
+- 回帰テスト: `demote_spares_manually_boosted_split`（手動で上げた分割が降格されず anchor にも連動しない）/ `demote_still_sinks_unprotected_split_when_other_is_protected`（protected 外は従来どおり降格）。
+
 ### 日付/時刻は「リテラルは学習しない・フォーマットは学習する」
 
 「きょう/あした/いま/…」の日付時刻候補（`conversion/datetime.rs`、生成器＝規則クラス）は**リテラル**（`2026/11/18`）を頻度学習しない（翌日以降に古い日付が固定される害を防ぐ＝`is_datetime_surface` で commit スキップ）。だが**どの形式を選んだか**（`ymd_slash` 等）は安定した選好なので `DateFormatStore`（`date_format.json`・常時ON・ローカル非共有）に記録し、日付候補グループ内で選好形式を上位に出す。
