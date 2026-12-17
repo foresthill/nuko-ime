@@ -387,7 +387,8 @@ flowchart TD
 - **③ 誤学習の降格**: count 拮抗時に間違い側を下げる決定的機構（count 上限／対数スケール／打ち直しでデクリメント）。`そこ(×27)` を `底(×28)` に勝たせたい等。過度な一般化で常用語を壊さない範囲で（→ over-generalization の教訓）。**打ち直しがある場合はこの降格を [打ち直し訂正メカニズム](RETYPE_CORRECTION.md) が担う**（誤を同読み・別表層で打ち直すと正が訂正 bias で決定的に 1 位。PR #211）。count 拮抗のうち「打ち直しが無い」ケースだけが残件。
 - **文脈学習（#228/A, 実装済）**: 前文節の表層で選好を切替える。独立ストア `context_freq.json`
   （`FrequencyEntry::context_hash` でなく）で実装。詳細は §2.5。残: flat 経路・prev を読みに拡張・後続語。
-- **Layer 1 の有界化（性能・2026-12-17・実装済 PR #277）**: relearn を集計カウント store `CountStore`（§2 Layer 1）へ移し、exact 保持のまま有界・増分 fold 化（**244ms→2.5ms**）。応急の bg 化は PR #276。詳細 `claudedocs/2026-12-17-input-lag-relearn-mainthread.md`。**残**: ② 毎確定の `context_freq`/`learning` save（~12ms）を入力バースト末へ寄せる（durability 設計判断）。将来 CountStore を真実源に observations.jsonl 自体の有界化も可能。
+- **Layer 1 の有界化（性能・2026-12-17・実装済 PR #277）**: relearn を集計カウント store `CountStore`（§2 Layer 1）へ移し、exact 保持のまま有界・増分 fold 化（**244ms→2.5ms**）。応急の bg 化は PR #276。詳細 `claudedocs/2026-12-17-input-lag-relearn-mainthread.md`。
+- **毎確定 save の idle 遅延（性能・2026-12-17・実装済 PR #278/②）**: `engine.commit` が毎確定で同期実行していた `context_freq.save`＋`learning.save`（実測 **16.3ms/確定**）を、確定バーストが 400ms 途切れた idle 時へ遅延（`DeferredSaves`＋`flush_pending_saves`、macOS 版のみ opt-in）。in-memory は即更新なので学習の効きは不変、クラッシュで失う窓は最大 400ms。既定 OFF で CLI/テストは不変。将来 CountStore を真実源に observations.jsonl 自体の有界化も可能。
 
 ## 参照
 - 具体メカニズム: [`RETYPE_CORRECTION.md`](RETYPE_CORRECTION.md)（打ち直し訂正・検証手順つき）
