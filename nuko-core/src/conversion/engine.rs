@@ -332,8 +332,23 @@ pub fn vowel_boundary_alternate_readings(reading: &str) -> Vec<String> {
         ('の', 'お'),
     ];
     const MAX: usize = 8; // 1 確定あたりの代替変換回数の上限（perf 保護）
+    // パターン2（な行→ん+母音, 単一 n 崩れ回復）は **な行 1 文字ごとにフル文変換を 1 本**足す。
+    // 毎 Space の重さの正体はこれで、コストは「文字数」でなく **読み中の な行の数** に比例する
+    // （#280 で段階計測。libakaza 本体 ~73ms に対し救済が ~290-535ms、その大半がパターン2）。
+    // 救済が実際に効くのは `れない→恋愛(れんあい)` や `ごかくににただけ→ご確認いただけ`
+    // （にに クラスタ）のような **な行が少ない語・句** で、な行が多い文（わたしのなまえはなかのです
+    // = な行4）が各位置で生む代替（わたしの→わたしん…）は文スコアでほぼ必ず原文に負ける＝無駄。
+    // そこでパターン2は **な行が少ない読みに限定**する（= 本来の単一 n 曖昧性に絞る）。
+    // パターン1（本命 nn打ち ん+な行→ん+母音）は ん+な行自体が稀なので常時 ON のまま。
+    // 閾値の効果（れない/メンテナのテスト 維持・な行多めの文を高速化・eval 不変）は
+    // `nuko eval` と実機 bench で実測（#280 follow-up、メンテナ選択=な行数ゲート）。
+    const PATTERN2_NA_ROW_MAX: usize = 2;
 
     let chars: Vec<char> = reading.chars().collect();
+    let na_row_count = chars
+        .iter()
+        .filter(|c| NA_ROW.iter().any(|(na, _)| na == *c))
+        .count();
     let mut out: Vec<String> = Vec::new();
     for i in 0..chars.len() {
         if out.len() >= MAX {
@@ -350,8 +365,9 @@ pub fn vowel_boundary_alternate_readings(reading: &str) -> Vec<String> {
             if s != reading && !out.contains(&s) {
                 out.push(s);
             }
-        } else {
+        } else if na_row_count <= PATTERN2_NA_ROW_MAX {
             // パターン2: な行 → ん＋母音（単一 n 崩れ回復。ん を挿入し母音に）
+            // な行が少ない読みだけ（な行過多の文は skip。上の const コメント参照）。
             let mut alt: Vec<char> = chars[..i].to_vec();
             alt.push('ん');
             alt.push(vowel);
@@ -3449,6 +3465,35 @@ mod tests {
         assert!(!vowel_boundary_alternate_readings("にほん").contains(&"にほん".to_string()));
         // 上限 (MAX=8) を超えない。
         assert!(vowel_boundary_alternate_readings("なにぬねのなにぬねのなにぬねの").len() <= 8);
+    }
+
+    /// ★ #280 follow-up: パターン2（単一 n 救済）は **な行が少ない読みだけ** に絞る
+    /// （な行ごとにフル文変換が増える＝毎 Space の重さの正体。な行過多の文では救済は
+    /// ほぼ勝たず無駄なので skip して高速化）。パターン1（ん+な行）は常時 ON。
+    #[test]
+    fn vowel_boundary_pattern2_gated_by_narow_count() {
+        // な行 1 つの単語: 単一 n 救済が効く（れない→れんあい=恋愛 の素）。
+        assert!(
+            vowel_boundary_alternate_readings("れない").contains(&"れんあい".to_string()),
+            "★ な行1つの語はパターン2 が発火する"
+        );
+        // メンテナがテストで固定する句（な行2つ）は維持される（上の回帰テストと整合）。
+        assert!(
+            vowel_boundary_alternate_readings("ごかくににただけ")
+                .contains(&"ごかくにんいただけ".to_string()),
+            "★ な行2つ（にに クラスタ）の単一 n 救済は維持"
+        );
+        // な行が多い文（わたしのなまえはなかのです = な行4）はパターン2 を出さない＝高速化。
+        // ん が無いのでパターン1 も出ず、代替は空（原文のまま libakaza に任せる）。
+        assert!(
+            vowel_boundary_alternate_readings("わたしのなまえはなかのです").is_empty(),
+            "★ な行過多の文はパターン2 を skip（空）"
+        );
+        // ただしパターン1（ん+な行）は な行数に関係なく常時 ON。
+        assert!(
+            vowel_boundary_alternate_readings("にまんねん").contains(&"にまんえん".to_string()),
+            "★ ん+な行（にまんねん→にまんえん）はパターン1 で常に生成"
+        );
     }
 
     /// ★ 文スコア = 各文節の選択候補 score 合計。異なる分割の比較に使う
