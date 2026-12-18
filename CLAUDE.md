@@ -355,6 +355,15 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 - observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。
 - ⚠️ `state.rs` の relearn / save 経路変更（#276-#278）。**実機 smoke 推奨**（打鍵→重くないか＋学習が従来どおり効くか。`./nuko-macos/scripts/smoke-test.sh`）。詳細は [`claudedocs/2026-12-17-input-lag-relearn-mainthread.md`](claudedocs/2026-12-17-input-lag-relearn-mainthread.md)。
 
+### 変換レイテンシ: 毎 Space の重さは libakaza でなく #192 の投機的フル文変換（#280・2026-12-18）
+
+「ことえりより明らかに遅い・打つと止まる・他アプリも遅い」を**段階計測で特定**（推測せず `convert_segmented` の各段に時計を仕込んだ）。真因は **libakaza ではなく nuko の `pick_best_nn_alternate_segmentation`（#192 の「ん＋母音」文全体救済）**。13字で libakaza 本体 ~73ms に対し pick_best が ~290-535ms（本体の 4-7 倍）。
+
+- 細胞レベル: `vowel_boundary_alternate_readings` が**パターン2（な行→ん+母音, 単一 n 崩れ回復）を な行文字ごと**に生成（MAX=8）し、各代替に**フル文変換 `backend.convert`（= `engine.convert` k=10 ＋ `convert_k_best` k=9 の 2 探索）**を回していた。
+- 修正: 採否判定は「文全体スコア」だけ要るので、`backend.best_path_score`（**k=1 の 1 探索**）に置換。多文節読みでは `convert` の最大候補スコア = 最良 k-best パス = `best_path_score` と一致 → **選別の正しさ不変**。
+- 検証（`--release`・実機モデル・before/after）: 13字 **587ms→127ms（~4.6倍速）**、`nuko eval` golden Top-1 89.09% / segment 85.71% / phrase 66.67% **全て BEFORE==AFTER**、救済バッテリ（にまんねん→にまんえん・ご確認・残念/案内 保全）も一致。
+- **IME はキー/変換を自プロセスのメインスレッドで同期処理し、サーバは複数アプリで共有** → 変換が重いと入力が詰まり他アプリも待つ。レイテンシ修正は入力クリティカルパスに効く。**実機 smoke 推奨**（打鍵が軽いか）。詳細は memory [[nuko-ime-nn-alternate-latency]]。
+
 ### 設計思想: 学習4層 ↔ 心の構造（意識/個人的無意識/集合的無意識/超意識）
 
 個人学習は**共有しない**、集合知は**有益な分だけアップデートで配布**、AI(dreaming)は**意図推論**——この振り分けは心の構造のメタファで整理できる。長期の設計思想は [`docs/LEARNING_ARCHITECTURE.md` §1.5](docs/LEARNING_ARCHITECTURE.md)（長期記憶）。このCLAUDE.md（短期記憶）には運用規約だけ置き、思想は docs 側を正とする。

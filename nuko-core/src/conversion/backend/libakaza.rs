@@ -198,6 +198,23 @@ impl LibakazaBackend {
         Ok(out)
     }
 
+    /// `reading` 全体の **1-best パス (最尤解釈) のスコア** を返す (無ければ `None`)。
+    ///
+    /// 「ん+母音」代替読みの採否判定 ([`crate::conversion::engine`] の
+    /// `pick_best_nn_alternate_segmentation`) で、原文 vs 各代替の「文全体の尤もらしさ」を
+    /// 比較するためだけに使う。候補列は要らずスコアだけ要るので、
+    /// [`Self::convert`] (= `engine.convert` k=10 + `convert_k_best` k=9 の **2 探索**) でなく
+    /// **k=1 の 1 探索**で済ませる (= 代替 1 件あたりの変換コストを削る。#192 の perf 修正)。
+    /// 多文節読みでは `convert` の最大候補スコア = 最良 k-best パス = ここで返す値と一致する。
+    #[must_use]
+    pub fn best_path_score(&self, reading: &str) -> Option<i64> {
+        if reading.is_empty() {
+            return None;
+        }
+        let paths = self.engine.convert_k_best(reading, None, 1).ok()?;
+        paths.first().map(|p| i64::from(cost_to_score(p.cost)))
+    }
+
     /// `reading` ちょうどを **1 語でカバーする「漢字を含む辞書語」** が k-best パスに
     /// あるか (= その読みが実在語か) を返す。
     ///

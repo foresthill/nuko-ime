@@ -1649,15 +1649,11 @@ impl ConversionEngine {
         if alts.is_empty() {
             return Ok(original); // な行 が無い = 代替なし
         }
-        // flat 変換の「文全体 最良候補スコア」。候補は降順だが念のため max を取る。
-        let flat_best = |r: &str| -> Option<i64> {
-            backend
-                .convert(r)
-                .ok()?
-                .iter()
-                .map(|c| i64::from(c.score))
-                .max()
-        };
+        // 文全体の「最尤解釈スコア」。原文 vs 各代替をこの 1 指標で strict-> 比較する。
+        // かつては `backend.convert`(= 2 探索) の最大候補スコアを使っていたが、スコアだけ
+        // 要るので **k=1 の 1 探索** (`best_path_score`) に落として代替 1 件あたりの費用を削る
+        // (#192 perf。多文節読みでは両者一致＝選別の正しさは不変。にまんえん/ご確認/eval で実測)。
+        let flat_best = |r: &str| -> Option<i64> { backend.best_path_score(r) };
         let Some(orig_best) = flat_best(reading) else {
             return Ok(original); // 原文 flat が取れない = 判定不能、原文維持
         };
