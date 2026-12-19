@@ -56,3 +56,9 @@ rstest = "0.26.1"
 [[bench]]
 name = "conversion"
 harness = false
+
+# ウォーム変換レイテンシ計器。libakaza backend (ConversionEngine::with_libakaza) を使うので
+# akaza feature 必須。これが無いと feature 無しの `--all-targets` ビルド (CI clippy) で失敗する。
+[[example]]
+name = "bench_convert"
+required-features = ["akaza"]
