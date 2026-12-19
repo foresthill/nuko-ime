@@ -1574,14 +1574,27 @@ impl ConversionEngine {
         // 単一語集合は文節の読みごとに libakaza へ問う (送りがなと連結分割を辞書で切り分く)。
         for seg in &mut segmented.segments {
             curate_pseudo_words(&mut seg.candidates);
-            // nn 代替読み由来の実語も単一語に含める (flat と同じ理由・merge_nn_alternates と対応)。
-            let mut whole_words = std::collections::HashSet::new();
-            for alt in nn_alternate_readings(&seg.reading) {
-                whole_words.extend(backend.whole_word_surfaces(&alt));
+            // ★ perf: 低品質分割の降格 ([`demote_low_quality_splits`]) は「漢字を含む単一語
+            //   anchor」と「漢字を含む分割候補 (≥anchor)」の**両方**が無いと構造的に不発。
+            //   = 漢字を含む候補が 2 つ未満なら必ず no-op。そのとき whole_words の構築
+            //   (文節×nn代替ごとに `whole_word_surfaces` = libakaza 2 フル探索) は丸ごと無駄なので
+            //   省く。結果は不変 (no-op をスキップするだけ)。長文の apply コストの主因
+            //   (「あしたのかいぎ…」で 113ms) がここだった (2026-12-19 計測)。
+            let kanji_cands = seg
+                .candidates
+                .iter()
+                .filter(|c| contains_kanji(&c.surface))
+                .count();
+            if kanji_cands >= 2 {
+                // nn 代替読み由来の実語も単一語に含める (flat と同じ理由・merge_nn_alternates と対応)。
+                let mut whole_words = std::collections::HashSet::new();
+                for alt in nn_alternate_readings(&seg.reading) {
+                    whole_words.extend(backend.whole_word_surfaces(&alt));
+                }
+                let protected =
+                    manual_protected_surfaces(&seg.candidates, &self.manual_scores, &seg.reading);
+                demote_low_quality_splits(&mut seg.candidates, &whole_words, &protected);
             }
-            let protected =
-                manual_protected_surfaces(&seg.candidates, &self.manual_scores, &seg.reading);
-            demote_low_quality_splits(&mut seg.candidates, &whole_words, &protected);
             // 万スケールの数+ねん は円(金額)へ収束 (flat と同じ規則。両経路配線 #178/#184)。
             let reading = seg.reading.clone();
             boost_manscale_yen_over_year(&mut seg.candidates, &reading);
@@ -2536,6 +2549,29 @@ mod tests {
         assert_eq!(cands[0].surface, before[0].surface, "高い が最上位のまま");
         for (a, b) in cands.iter().zip(before.iter()) {
             assert_eq!(a.score, b.score, "全て単一語なのでスコア不変");
+        }
+    }
+
+    /// perf ガードの健全性 pin: 漢字を含む候補が 2 つ未満なら demote は構造的に no-op。
+    /// = `apply_segment_layers` が「漢字候補 < 2 の文節で whole_words 構築ごとスキップ」しても
+    /// 結果が変わらない前提 (2026-12-19 の変換もたつき最適化)。これが崩れたらガードも要見直し。
+    #[test]
+    fn demote_is_noop_with_fewer_than_two_kanji_candidates() {
+        let cand = |s: &str, score: i32| Candidate::new(s, "あした").with_score(score);
+        // 漢字候補は 明日 の 1 つだけ (あした/アシタ はかな)。anchor か split の片方しか居ない
+        // ので、どんな whole_words を渡しても降格は起きない。
+        let mut cands = vec![
+            cand("明日", 98_000),
+            cand("あした", -100),
+            cand("アシタ", -200),
+        ];
+        let before = cands.clone();
+        // 明日 を単一語扱い・そうでない (split) 扱い、両方のケースで無変化を確認。
+        demote_low_quality_splits(&mut cands, &ww(&["明日"]), &ww(&[]));
+        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]));
+        for (a, b) in cands.iter().zip(before.iter()) {
+            assert_eq!(a.surface, b.surface, "並び不変");
+            assert_eq!(a.score, b.score, "スコア不変 (漢字候補 < 2 なので no-op)");
         }
     }
 

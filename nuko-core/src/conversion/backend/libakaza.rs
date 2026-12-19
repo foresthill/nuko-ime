@@ -45,7 +45,17 @@ type Engine =
 pub struct LibakazaBackend {
     engine: Engine,
     model_dir: PathBuf,
+    /// `whole_word_surfaces(reading)` のメモ化。(model, reading) だけに依存する純関数なので
+    /// キャッシュしても結果は不変 (model はロード後 immutable)。実機では共通文節 (です/から/の/
+    /// は…) が毎変換で再出現し、apply_segment_layers が文節ごとに 2 フル探索を回していた
+    /// (長文で ~110ms, 2026-12-19 計測)。読みキーでメモ化すると 2 回目以降は探索ゼロになる。
+    /// `&self` から書くので `Mutex`。有界化のため上限超過で丸ごとクリア (単純・衝突稀)。
+    whole_word_cache: Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 }
+
+/// `whole_word_cache` のエントリ上限。超えたら丸ごとクリアして作り直す (session 内の読み異種数は
+/// 高々数千なので実質上限に当たらないが、暴走防止の安全弁)。
+const WHOLE_WORD_CACHE_CAP: usize = 16_384;
 
 impl LibakazaBackend {
     /// モデルディレクトリを指定してバックエンドを構築する。
@@ -91,7 +101,11 @@ impl LibakazaBackend {
 
         tracing::info!(model_dir = %model_dir.display(), "libakaza バックエンドを初期化しました");
 
-        Ok(Self { engine, model_dir })
+        Ok(Self {
+            engine,
+            model_dir,
+            whole_word_cache: Mutex::new(std::collections::HashMap::new()),
+        })
     }
 
     /// 読み (ひらがな) を変換し、候補リストを返す。
@@ -263,6 +277,27 @@ impl LibakazaBackend {
     /// 構成: (1) 最良分割が単一文節ならその全候補、(2) k-best の単一文節パスの表層。
     #[must_use]
     pub fn whole_word_surfaces(&self, reading: &str) -> std::collections::HashSet<String> {
+        if reading.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        // メモ化ヒット: (model, reading) 純関数なので使い回して可 (結果不変)。
+        if let Ok(cache) = self.whole_word_cache.lock() {
+            if let Some(hit) = cache.get(reading) {
+                return hit.clone();
+            }
+        }
+        let set = self.compute_whole_word_surfaces(reading);
+        if let Ok(mut cache) = self.whole_word_cache.lock() {
+            if cache.len() >= WHOLE_WORD_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(reading.to_string(), set.clone());
+        }
+        set
+    }
+
+    /// `whole_word_surfaces` の実体 (メモ化なし)。model + reading の純関数。
+    fn compute_whole_word_surfaces(&self, reading: &str) -> std::collections::HashSet<String> {
         let mut set = std::collections::HashSet::new();
         if reading.is_empty() {
             return set;
