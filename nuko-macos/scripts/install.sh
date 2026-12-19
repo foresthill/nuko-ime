@@ -70,11 +70,16 @@ done
 echo "[3/4] インストール中..."
 mkdir -p "$INSTALL_DIR"
 
-# 既存プロセスを停止
-killall "$APP_NAME" 2>/dev/null || true
-sleep 1
+# ★ 差し替え順序 (2026-12-19 変更): 先に新バンドルをアトミックに配置し、killall は最後に行う。
+#   旧実装は「killall → 差し替え(rm→mv)」順だった。NukoIME は KeepAlive でなく runningboardd の
+#   オンデマンドジョブで、kill 後 ~7s で自動 respawn する (2026-12-19 実測)。差し替えの窓中に
+#   respawn が走ると、削除中の旧 inode を掴んだプロセスと新バンドルが乖離し、imklaunchagent の
+#   起動マッピングが stale になる一因になり得た (再インストール後に「全ローマ字/打てない」で要
+#   ログイン)。先に新バンドルを置いておけば、kill 後の respawn は常に新バイナリを掴む。
+#   詳細: memory [[nuko-ime-install-reregister]]。
 
-# バンドルを「ほぼアトミック」に差し替える。
+# バンドルを「ほぼアトミック」に差し替える。稼働中の旧プロセスは旧 inode を開いたまま走り続け、
+# mv は path を貼り替えるだけなので走行中プロセスに影響しない。
 # rm -rf → cp -R は数秒バンドルが消える窓を作り、その隙に TIS が有効入力ソース一覧
 # (AppleEnabledInputSources) から外して「ぬこIMEが選べない」状態になることがある
 # (2026-10 実機)。新バンドルを隣に用意してから mv で一瞬置換し、窓を最小化する。
@@ -106,8 +111,14 @@ else
     echo "  (swift が無いため TISRegisterInputSource をスキップ。入力ソース切替かログインで反映されます)"
 fi
 
-# ★ ここで `open` は絶対にしない。killall で止めた旧プロセスは、ユーザーが入力ソースを
-#   選択した時点で TIS がクリーンに起動し直し、そのプロセスが接続を単独で握る。
+# 最後に旧プロセスを停止する。新バンドルは既に配置・再登録済みなので、runningboardd による
+# オンデマンド respawn (kill 後 ~7s) は新バイナリを掴む。
+# ★ ここで `open` は絶対にしない。killall で止めた旧プロセスは、runningboardd / ユーザーの
+#   入力ソース選択で TIS がクリーンに起動し直し、そのプロセスが接続を単独で握る。open は
+#   その自動 respawn と IMK 接続 (com.nuko.inputmethod.Nuko_Connection) を奪い合い「追加
+#   できるのに打てない」事故を招く (2026-10 実機 / Apple DTS FB23026482)。
+killall "$APP_NAME" 2>/dev/null || true
+sleep 1
 
 echo "[4/4] 完了！"
 echo ""
