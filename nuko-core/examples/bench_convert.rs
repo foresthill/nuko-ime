@@ -77,12 +77,19 @@ fn main() {
     ];
     let iters = 40usize;
 
+    // cold = 各読みの「初回タッチ」1 回（warmup 前）。実機で人がその語を初めて変換する瞬間相当。
+    // warm = warmup 後の median（同じ語を打ち直す/連続変換する瞬間相当）。
+    // 「短文でも遅い」が cold なのか warm なのかを切り分けるため両方出す。
     println!(
-        "{:<4} {:<22} {:>7} {:>7} {:>7} {:>7}",
-        "len", "reading", "min", "med", "p95", "max"
+        "{:<4} {:<22} {:>7} {:>7} {:>7} {:>7} {:>7}",
+        "len", "reading", "cold", "min", "med", "p95", "max"
     );
     let mut grand: Vec<f64> = Vec::new();
     for (tag, r) in readings {
+        // cold: この読みに触れる最初の 1 回を計測（warmup 前＝キャッシュ miss）
+        let tc = Instant::now();
+        let _ = engine.convert_segmented(r).expect("convert_segmented");
+        let cold = tc.elapsed().as_secs_f64() * 1e3;
         // warmup (キャッシュ・分岐予測を温める)
         for _ in 0..3 {
             let _ = engine.convert_segmented(r);
@@ -96,9 +103,10 @@ fn main() {
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         grand.extend_from_slice(&ms);
         println!(
-            "{:<4} {:<22} {:>7.1} {:>7.1} {:>7.1} {:>7.1}",
+            "{:<4} {:<22} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.1}",
             tag,
             r,
+            cold,
             ms[0],
             pctile(&ms, 0.5),
             pctile(&ms, 0.95),

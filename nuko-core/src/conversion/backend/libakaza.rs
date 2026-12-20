@@ -51,11 +51,22 @@ pub struct LibakazaBackend {
     /// (長文で ~110ms, 2026-12-19 計測)。読みキーでメモ化すると 2 回目以降は探索ゼロになる。
     /// `&self` から書くので `Mutex`。有界化のため上限超過で丸ごとクリア (単純・衝突稀)。
     whole_word_cache: Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    /// `convert_segmented(reading)` (= 強制境界なしの Viterbi 全文復号) のメモ化。
+    /// libakaza の復号は (model, reading) だけに依存する純関数 (model はロード後 immutable・
+    /// 学習やスコア層は後段 `apply_segment_layers` で乗るので backend 出力は読みだけの関数)
+    /// なので、キャッシュしても結果は不変。実機の毎 Space の床 (9 字の句でも ~41ms, 長文 ~65ms,
+    /// 2026-12-20 計測) がここ。同じ読みの 2 回目以降 (頻出語・打ち直し・再変換) は復号ゼロになる。
+    /// `clone` を返すので呼び出し側の後続ミューテーション (pick_best / apply) はキャッシュを汚さない。
+    /// 強制境界版 (`convert_segmented_forced`) は範囲依存なので**キャッシュしない**。
+    segmented_cache: Mutex<std::collections::HashMap<String, SegmentedConversion>>,
 }
 
 /// `whole_word_cache` のエントリ上限。超えたら丸ごとクリアして作り直す (session 内の読み異種数は
 /// 高々数千なので実質上限に当たらないが、暴走防止の安全弁)。
 const WHOLE_WORD_CACHE_CAP: usize = 16_384;
+
+/// `segmented_cache` のエントリ上限。意味は `WHOLE_WORD_CACHE_CAP` と同じ (暴走防止の安全弁)。
+const SEGMENTED_CACHE_CAP: usize = 16_384;
 
 impl LibakazaBackend {
     /// モデルディレクトリを指定してバックエンドを構築する。
@@ -105,6 +116,7 @@ impl LibakazaBackend {
             engine,
             model_dir,
             whole_word_cache: Mutex::new(std::collections::HashMap::new()),
+            segmented_cache: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -348,7 +360,20 @@ impl LibakazaBackend {
     /// - libakaza が空文節列を返した → 空の `SegmentedConversion`
     /// - 正常 → 文節ごとに candidates が cost 昇順で並んだ `SegmentedConversion`
     pub fn convert_segmented(&self, reading: &str) -> Result<SegmentedConversion> {
-        self.convert_segmented_inner(reading, None)
+        // 読みキーでメモ化 (強制境界なし経路のみ)。(model, reading) の純関数なので結果不変。
+        if let Ok(cache) = self.segmented_cache.lock() {
+            if let Some(hit) = cache.get(reading) {
+                return Ok(hit.clone());
+            }
+        }
+        let computed = self.convert_segmented_inner(reading, None)?;
+        if let Ok(mut cache) = self.segmented_cache.lock() {
+            if cache.len() >= SEGMENTED_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(reading.to_string(), computed.clone());
+        }
+        Ok(computed)
     }
 
     /// 文節境界を **強制** して変換する (文節伸縮 = Shift+←→ 用)。
