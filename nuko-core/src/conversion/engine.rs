@@ -268,6 +268,27 @@ const USER_DICT_BOOST: i32 = 200_000;
 /// 値を上げるとより長い読みでもライブ推測が効くが、その分 1 打鍵の最悪レイテンシが伸びる。
 const LIVE_CONVERT_MAX_READING_CHARS: usize = 24;
 
+/// `pick_best_nn_alternate_segmentation` (#192 の「ん+母音」文全体救済) を行う読みの長さ上限。
+///
+/// 救済は「原文」と「ん+な行→ん+母音 に置換した各代替」の**文全体スコア**を
+/// `best_path_score` (k=1・O(文長)) で総当たり比較する。代替数は な行数で増えるので、
+/// 長文では ~O(文長 × な行数) に膨らむ (実機 cold 計測 2026-12-22: 23字 107ms / 35字 472ms
+/// ＝ libakaza 本体すら超える。claudedocs/2026-12-22-felt-lag-onchip-measurement.md)。
+///
+/// 一方 nn 曖昧性は**語**の性質 (にまんえん=6字 / しんに=3字 / ごかくにん…=短句) で、長い
+/// **文**では文 LM が支配するため代替が原文を超えにくく、救済はほぼ不発＝コストだけ払う。
+/// そこでこの文字数を超える読みは救済をスキップして原文の分割を返す (#281 が pattern2 を
+/// 「な行数」でゲートしたのと同発想の「長さゲート」)。
+///
+/// 値は eval 全データの最長読み (golden_seg「きしゃのきしゃがきしゃできしゃした」=17字) を
+/// **上回る**ように選ぶ。これにより eval は構造的に無影響 (回帰しようがない) で、既知の nn 救済
+/// ケースも全て短く保全される。超える長文でだけ救済を落とす (Space 変換は従来どおり効く)。
+///
+/// `pick_best_nn_alternate_segmentation` (akaza 専用) でしか使わないので feature gate する
+/// (非 akaza ビルドで dead_code 警告にならないように。[[nuko-ime-crossplatform-clippy]])。
+#[cfg(feature = "akaza")]
+const NN_ALTERNATE_MAX_READING_CHARS: usize = 18;
+
 /// 「ん + な行(な/に/ぬ/ね/の)」を「ん + 母音(あ/い/う/え/お)」に置換した **代替読み** を生成する。
 ///
 /// ローマ字の「nn+母音」は `ん+な行` に固定されるため (`jikannarutoki→じかんなるとき`)、
@@ -1672,6 +1693,11 @@ impl ConversionEngine {
         reading: &str,
         original: SegmentedConversion,
     ) -> Result<SegmentedConversion> {
+        // 長さゲート: 超長文は救済がほぼ不発でコストだけ爆発する (O(文長 × な行数))。
+        // 閾値と根拠は NN_ALTERNATE_MAX_READING_CHARS の doc 参照 (eval 最長 17字 < 18)。
+        if reading.chars().count() > NN_ALTERNATE_MAX_READING_CHARS {
+            return Ok(original);
+        }
         // 広め生成: ん+な行→ん+母音 (nn打ち) と な行→ん+母音 (単一n打ち) の両方。
         // 原文は含まないので skip 不要。
         let alts = vowel_boundary_alternate_readings(reading);

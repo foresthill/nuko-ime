@@ -159,6 +159,14 @@ fn debug_log(msg: &str) {
     }
 }
 
+/// 実機 felt lag 計測用の ms 計時ログ (一時的・`/tmp/nuko-ime-debug.on` マーカーで有効)。
+/// `debug_log` と同じゲートなので日常使用ではゼロコスト。Space 変換経路の各段
+/// (convert_segmented / segmented_preferred / flat convert / 表示=setMarkedText+panel) に
+/// 仕込んで「どこで時間を食っているか」を実機で採取する (2026-12-22, felt lag 調査)。
+fn lat_log(label: &str, dur: std::time::Duration) {
+    debug_log(&format!("[lat] {label}: {:.1}ms", dur.as_secs_f64() * 1e3));
+}
+
 // --- Ivars ---
 
 /// スコア編集モード (#228, ⇧↑) の作業状態。候補パネルで、選んでいる候補の点数を
@@ -1844,6 +1852,7 @@ impl NukoInputController {
     }
 
     fn do_convert(&self, client: &AnyObject) {
+        let _t_all = std::time::Instant::now();
         let mut state = self.ivars().state.borrow_mut();
 
         let remaining = state.romaji.flush();
@@ -1876,9 +1885,15 @@ impl NukoInputController {
             // 一本化した。ライブ変換 (live_convert, #229) と同じ 1 つの判定を共有し、ロジックが
             // 2 箇所に分裂しないようにする (旧: ここに nn_ambiguous/prefer_flat/use_segmented を
             // インライン展開していた)。判定の中身・根拠は engine.segmented_preferred の doc 参照。
-            match with_engine(|engine| engine.convert_segmented(&composition)) {
+            let _t_seg = std::time::Instant::now();
+            let seg_res = with_engine(|engine| engine.convert_segmented(&composition));
+            lat_log("convert_segmented", _t_seg.elapsed());
+            match seg_res {
                 Ok(Some(seg)) => {
-                    if with_engine(|e| e.segmented_preferred(&composition, &seg)) {
+                    let _t_pref = std::time::Instant::now();
+                    let preferred = with_engine(|e| e.segmented_preferred(&composition, &seg));
+                    lat_log("segmented_preferred", _t_pref.elapsed());
+                    if preferred {
                         Ok(Some(seg))
                     } else {
                         Ok(None)
@@ -1911,15 +1926,22 @@ impl NukoInputController {
                 state.segmented = Some(segmented);
                 state.candidates = Some(focused_candidates);
                 drop(state);
+                let _t_disp = std::time::Instant::now();
                 Self::set_marked_text_focused(client, &surface, focus_start, focus_len);
+                let _t_panel = std::time::Instant::now();
+                lat_log("set_marked_text(seg)", _t_disp.elapsed());
                 self.show_candidate_panel(client);
+                lat_log("show_candidate_panel(seg)", _t_panel.elapsed());
+                lat_log("do_convert TOTAL(seg)", _t_all.elapsed());
                 return;
             }
             // 単一文節時は従来の flat 経路の方が候補揃いが豊富 (k-best + 静的辞書 + かな variants) なので fall through
         }
 
         // 2. 従来の flat な変換 (libakaza 無効 / 単一文節 / segmented 失敗時)
+        let _t_flat = std::time::Instant::now();
         let result = with_engine(|engine| engine.convert(&composition, &state.context));
+        lat_log("flat convert", _t_flat.elapsed());
         match result {
             Ok(candidates) => {
                 let count = candidates.iter().count();
@@ -1935,8 +1957,13 @@ impl NukoInputController {
                     state.segmented = None;
                     state.candidates = Some(candidates);
                     drop(state);
+                    let _t_disp = std::time::Instant::now();
                     Self::set_marked_text_on_client(client, &surface);
+                    let _t_panel = std::time::Instant::now();
+                    lat_log("set_marked_text(flat)", _t_disp.elapsed());
                     self.show_candidate_panel(client);
+                    lat_log("show_candidate_panel(flat)", _t_panel.elapsed());
+                    lat_log("do_convert TOTAL(flat)", _t_all.elapsed());
                 } else {
                     debug_log("do_convert: no selected candidate, showing composition");
                     let display = state.display_text();
