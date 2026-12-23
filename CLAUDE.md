@@ -372,7 +372,10 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 felt lag の**本命**は逐次（ライブ）変換。現状の `live_convert`（#229）は「未確定の読み全体を毎打鍵フル再デコード」なので、文が伸びるほど**どんどん重くなり**（＝`LIVE_CONVERT_MAX_READING_CHARS`=24 の上限を入れた理由）、毎打鍵で全体が変換し直されて**見た目も churn する**。macOS標準/Google と同じく**左の安定した文節を確定していき、末尾の未確定窓だけをライブ変換**すれば、①軽い（末尾だけ再デコード）②churn 消える（左は固定）③長さ上限が不要、が同時に解ける。
 
 - **Stage 1（済・純粋関数・CI テスト可）**: `plan_live_commit(segments, threshold_chars) -> LiveCommitPlan`（engine.rs）。末尾の未確定読みが閾値以内に収まるよう**先頭文節から最小限だけ確定**する計画（確定表層＋確定読み字数）を返す。不変条件＝**最後の1文節は必ずライブに残す**／全文≤閾値 or 文節1つ以下なら確定しない／候補空文節で停止。閾値は**引数**（`LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT`=8 は既定値）＝**調整・テスト前提**（メンテナ要望）。モデル不要なので CI で pin（`plan_live_commit_*` テスト）。
-- **Stage 2（別PR・smoke 必須）**: controller.rs 配線。`state.composition` を**未確定の読みだけ**にし、毎打鍵 `plan_live_commit` の `committed_surface` を `insertText` で確定＋`committed_reading_chars` を composition から除去、末尾を marked でライブ表示。**一番難しいのは誤確定時の Backspace 境界越え復帰**＝IMK 境界なので smoke 必須。runtime 調整可能な閾値（state.rs のマーカー/設定）もここで配線。
+- **Stage 2a（配線済・smoke 待ち）**: controller.rs `commit_live_prefix`。`state.composition` を**未確定の読みだけ**にし、毎打鍵 plan の `committed_surface` を `insertText` で確定＋`committed_reading_chars` を composition から除去、末尾を marked でライブ表示。確定は最終（難所 B の Backspace 復帰は Stage 2b・別PR）。runtime 調整可能な閾値は `state.rs::live_commit_threshold()`（`~/Library/Application Support/nuko-ime/LIVE_COMMIT_THRESHOLD` ファイル）。
+- **⚠️ 重いアプリ崩壊（難所 C・観測済み #287）**: Stage 2a 投入後、Electron 系メール等で**生ローマ字がかなにすらならず残る**崩壊を観測（ことえりでは起きない）。切り分け＝**ライブ OFF で再現せず**（1回・メンテナ）→ **Stage 2a の毎打鍵 insertText が引き金の公算**（断定はしない）。
+- **難所 A 再設計＝安定性ゲート（済・純粋関数）**: 長さ条件だけだと「まだ形成途中の文節」も超過で確定し誤確定＋重いアプリで打鍵中に insertText 割り込み。→ `plan_live_commit_stable(segments, prev_readings, threshold)` で**直前打鍵から読み境界が変わっていない先頭文節だけ**確定（安定前置＝先頭から読み完全一致する文節数、初回 prev 空＝確定しない）。controller は `state.prev_live_readings`（確定後に残った窓の読み列）を毎打鍵更新・`reset` で空に。効果＝①誤確定減 ②insertText の発火が境界安定まで遅れる。**この controller 配線は smoke 必須**（ネイティブ & Electron 両方で崩壊が収まるか確認してから #286 を Draft 解除）。
+- **さらなる改良余地**: 「N 打鍵連続で安定」まで待つ（現状 1 打鍵）＝controller 側に文節ごと安定カウンタ。詳細設計は [`claudedocs/2026-12-23-left-committed-live-conversion-design.md`](claudedocs/2026-12-23-left-committed-live-conversion-design.md)。
 
 ### 設計思想: 学習4層 ↔ 心の構造（意識/個人的無意識/集合的無意識/超意識）
 

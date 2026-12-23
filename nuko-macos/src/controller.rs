@@ -1841,16 +1841,31 @@ impl NukoInputController {
                 return;
             }
             let threshold = crate::state::live_commit_threshold();
-            let plan = with_engine(|e| {
+            // 安定性ゲート (難所 A): 直前打鍵の窓セグメンテーションを渡し、読み境界が
+            // 変わっていない先頭文節だけを確定対象にする。合わせて今回の窓の読み列を保存。
+            let prev = std::mem::take(&mut state.prev_live_readings);
+            let planned = with_engine(|e| {
                 e.convert_segmented(&state.composition)
                     .ok()
                     .flatten()
-                    .map(|seg| nuko_core::conversion::plan_live_commit(&seg.segments, threshold))
+                    .map(|seg| {
+                        let readings: Vec<String> =
+                            seg.segments.iter().map(|s| s.reading.clone()).collect();
+                        let plan = nuko_core::conversion::plan_live_commit_stable(
+                            &seg.segments,
+                            &prev,
+                            threshold,
+                        );
+                        (plan, readings)
+                    })
             });
-            let Some(plan) = plan else {
+            let Some((plan, readings)) = planned else {
+                // セグメンテーションが取れない: 次回の安定判定用に prev は空のままにする。
                 return;
             };
             if plan.commit_count == 0 || plan.committed_surface.is_empty() {
+                // 確定しない: 今回の窓の読み列を次回の安定判定の基準として保存。
+                state.prev_live_readings = readings;
                 return;
             }
             // 先頭文節を確定 (client に挿入) → composition 先頭から確定読みを除去。
@@ -1865,6 +1880,8 @@ impl NukoInputController {
                 plan.committed_surface, remaining
             ));
             state.composition = remaining;
+            // 次回の安定判定の基準 = 確定後に残った窓のセグメンテーション読み列。
+            state.prev_live_readings = readings.into_iter().skip(plan.commit_count).collect();
         }
         #[cfg(not(feature = "akaza"))]
         {

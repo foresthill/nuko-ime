@@ -2287,6 +2287,12 @@ pub struct InputState {
     ///
     /// 同じ英数 F キーを連打すると 3 段で循環する。新しい文字入力が来たら 0 に戻す。
     pub fkey_alnum_stage: u8,
+    /// 左確定型ライブ変換 (#229 Stage 2) の **直前打鍵の未確定窓セグメンテーション読み列**。
+    ///
+    /// `commit_live_prefix` が [`nuko_core::conversion::plan_live_commit_stable`] に渡し、
+    /// 「直前打鍵から読み境界が変わっていない先頭文節だけ確定」する安定性ゲートに使う
+    /// (難所 A)。毎打鍵、確定後に残った窓のセグメンテーション読みで更新する。reset で空に。
+    pub prev_live_readings: Vec<String>,
     // 注: 「かな」キー押下時刻は controller 横断で効かせる必要があるため
     // InputState (per-controller ivar) ではなく thread_local `LAST_KANA_PRESS`
     // (このファイル上部) で保持する。落とし穴 #4 (controller 複数生成) 対策。
@@ -2306,6 +2312,7 @@ impl InputState {
             segment_resized: false,
             raw_input: String::new(),
             fkey_alnum_stage: 0,
+            prev_live_readings: Vec::new(),
         }
     }
 
@@ -2319,6 +2326,7 @@ impl InputState {
         self.raw_input.clear();
         self.fkey_alnum_stage = 0;
         self.segment_resized = false;
+        self.prev_live_readings.clear();
     }
 
     /// 変換結果が存在するか (`candidates` か `segmented` のどちらかが Some)

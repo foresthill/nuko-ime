@@ -50,10 +50,17 @@ macOS 標準/Google 日本語入力が採る方式（観察ベース）。**左�
 
 早すぎる確定は**誤確定**（まだ境界が動くのに固定してしまう）を生み、遅すぎると窓が伸びて重くなる。トレードオフ。
 
-- nuko の選択（Stage 1）: **未確定窓の読みが閾値を超えたら、超過分の先頭文節を確定**する。閾値は調整可能（既定 8 字）。
+- Stage 1（長さのみ）: **未確定窓の読みが閾値を超えたら、超過分の先頭文節を確定**する。閾値は調整可能（既定 8 字）。純粋関数 `plan_live_commit(segments, threshold)`。
 - 不変条件: **最後の1文節は必ずライブに残す**（まだ打鍵中＝最も境界が動く）。全文が閾値以内なら確定しない。
-- 純粋関数 `plan_live_commit(segments, threshold)` に切り出し、**モデル不要で CI テスト可能**にした（閾値ごとの確定数を pin）。「どこで確定するか」のロジックを IMK から分離したのが肝。
-- **将来の改良余地**: 「文節境界が N 打鍵変わっていない＝安定」を確定条件に足す（時間/安定性ベース）。閾値（長さ）だけより誤確定が減るはず（要実測）。
+- 「どこで確定するか」のロジックを IMK から分離し、**モデル不要で CI テスト可能**にした（閾値ごとの確定数を pin）のが肝。
+
+**再設計（安定性ゲート・2026-12-23、難所Cの崩壊を受けて）**: 長さだけでは「まだ形成途中で境界が動いている文節」も超過しただけで確定し、①誤確定になり ②重いアプリで insertText が打鍵中に割り込む。そこで**長さ条件に「安定」条件を重ねる**:
+
+- `plan_live_commit_stable(segments, prev_readings, threshold)`（純粋関数・CI テスト済）。`prev_readings` = **直前打鍵の未確定窓セグメンテーションの読み列**。
+- **直前打鍵から読みが変わっていない先頭文節だけ**を確定対象にする（安定前置 = 先頭から読みが完全一致する文節数）。初回打鍵（prev 空）は安定前置 0 = 確定しない。
+- 効果: ①境界が落ち着いた所だけ確定＝**誤確定が減る** ②確定(insertText)の発火が境界安定まで**遅れる**＝重いアプリでの marked/insert 割り込みが減る。
+- controller は `state.prev_live_readings` を毎打鍵更新（確定後に残った窓の読み列）。`reset` で空に。
+- **さらなる改良余地**: 「N 打鍵連続で安定」まで待つ（現状は 1 打鍵の安定）。controller 側に文節ごとの安定カウンタを持たせる（要実測・smoke）。
 
 ### 難所 B: 誤確定を Backspace で戻せるか（境界越え復帰）
 
@@ -80,9 +87,9 @@ macOS 標準/Google 日本語入力が採る方式（観察ベース）。**左�
 
 | 層 | 物 | smoke |
 |---|---|---|
-| nuko-core engine.rs | `plan_live_commit` / `LiveCommitPlan` / `LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT`（純粋・テスト済） | 不要 |
-| nuko-macos state.rs | `live_commit_threshold()`（`LIVE_COMMIT_THRESHOLD` ファイルで調整可） | 不要 |
-| nuko-macos controller.rs | `commit_live_prefix(client, state)`（insertText 確定＋composition トリム） | **必須** |
+| nuko-core engine.rs | `plan_live_commit`（長さのみ）/ `plan_live_commit_stable`（安定性ゲート・難所A本線）/ `LiveCommitPlan` / `LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT`（純粋・テスト済） | 不要 |
+| nuko-macos state.rs | `live_commit_threshold()`（`LIVE_COMMIT_THRESHOLD` ファイルで調整可）/ `InputState.prev_live_readings`（安定判定の直前窓） | 不要 |
+| nuko-macos controller.rs | `commit_live_prefix(client, state)`（`plan_live_commit_stable` で確定＋composition トリム＋prev_live_readings 更新） | **必須** |
 
 - 確定計画（純粋・どこで確定するか）と IMK 配線（確定の副作用）を分離。難所 A のロジックは CI でテスト、controller は薄く。
 - 閾値は**再ビルド無しで調整**: `echo 5 > ~/Library/Application\ Support/nuko-ime/LIVE_COMMIT_THRESHOLD`。計測・チューニング前提（メンテナ要望）。

@@ -296,7 +296,7 @@ pub struct LiveCommitPlan {
     pub committed_reading_chars: usize,
 }
 
-/// 現在の未確定セグメンテーションから「左をどこまで確定するか」を決める純粋関数。
+/// 現在の未確定セグメンテーションから「左をどこまで確定するか」を決める純粋関数 (**長さ条件のみ**)。
 ///
 /// 末尾(未確定)の読みが `threshold_chars` 以内に収まるよう、**先頭の文節から最小限だけ**確定する。
 /// モデル不要の純粋ロジックなので CI でテストできる (surface は呼び出し側が持つ分割結果から取る)。
@@ -305,8 +305,52 @@ pub struct LiveCommitPlan {
 /// - **最後の 1 文節は必ずライブに残す** (まだ打鍵中＝最も境界が動く。全確定はしない)。
 /// - 全文の読みが `threshold_chars` 以内、または文節が 1 つ以下なら `commit_count = 0`。
 /// - 候補が空の文節に当たったらそこで確定を止める (surface が取れない = 確定できない)。
+///
+/// 長さだけを見るので「まだ形成途中の文節」も超過すれば確定してしまう (= 誤確定になりやすい)。
+/// 安定性を重ねて誤確定と確定頻度を下げたい場合は [`plan_live_commit_stable`] を使う (難所 A・#229)。
 #[must_use]
 pub fn plan_live_commit(segments: &[Segment], threshold_chars: usize) -> LiveCommitPlan {
+    // 安定性ゲート無し (max_commit = 上限なし) = 従来どおり長さ条件だけ。
+    plan_live_commit_capped(segments, threshold_chars, usize::MAX)
+}
+
+/// 安定性ゲート付きの左確定計画 (**長さ条件＋安定条件**。難所 A・#229 の本線)。
+///
+/// `prev_readings` は**直前の打鍵のセグメンテーションの読み列**。読みが直前打鍵から変わって
+/// いない**先頭文節だけ**を確定対象にする ([`plan_live_commit`] の長さ条件に「安定」を重ねる)。
+///
+/// なぜ: 長さ条件だけだと、まだ打鍵中で境界が動いている文節を超過しただけで確定してしまい
+/// 誤確定になる。直前打鍵と読みが一致する先頭文節＝境界が落ち着いた所だけ確定すれば、
+/// ①誤確定が減り ②確定 (insertText) の発火が境界安定まで遅れる (重いアプリでの marked/insert
+/// 割り込みを減らす。難所 C の崩壊対策)。
+///
+/// 初回打鍵 (`prev_readings` 空) は安定前置 0 = 確定しない。
+#[must_use]
+pub fn plan_live_commit_stable(
+    segments: &[Segment],
+    prev_readings: &[String],
+    threshold_chars: usize,
+) -> LiveCommitPlan {
+    let stable = stable_prefix_len(segments, prev_readings);
+    plan_live_commit_capped(segments, threshold_chars, stable)
+}
+
+/// `segments` と `prev_readings` の**先頭から読みが完全一致する文節数** (安定した先頭長)。
+fn stable_prefix_len(segments: &[Segment], prev_readings: &[String]) -> usize {
+    segments
+        .iter()
+        .zip(prev_readings.iter())
+        .take_while(|(s, prev)| s.reading == **prev)
+        .count()
+}
+
+/// [`plan_live_commit`] / [`plan_live_commit_stable`] の共通本体。
+/// `max_commit` = 確定してよい先頭文節数の上限 (安定性ゲート。長さ条件版は `usize::MAX`)。
+fn plan_live_commit_capped(
+    segments: &[Segment],
+    threshold_chars: usize,
+    max_commit: usize,
+) -> LiveCommitPlan {
     // 文節 1 つ以下は常にライブ (確定しない)。
     if segments.len() <= 1 {
         return LiveCommitPlan::default();
@@ -317,12 +361,14 @@ pub fn plan_live_commit(segments: &[Segment], threshold_chars: usize) -> LiveCom
     if total <= threshold_chars {
         return LiveCommitPlan::default();
     }
-    // 末尾の未確定が threshold 以内になるまで先頭文節を確定。最後の 1 文節は残す。
+    // 末尾の未確定が threshold 以内になるまで先頭文節を確定。
+    // 上限は「最後の 1 文節は必ず残す (len-1)」と「安定した先頭長 (max_commit)」の小さい方。
+    let limit = max_commit.min(segments.len() - 1);
     let mut commit_count = 0;
     let mut remaining = total;
     let mut committed_surface = String::new();
     let mut committed_reading_chars = 0;
-    while commit_count < segments.len() - 1 && remaining > threshold_chars {
+    while commit_count < limit && remaining > threshold_chars {
         // 候補が空 = surface 不明なら、ここで確定を止める (壊れた確定を避ける)。
         let Some(surface) = segments[commit_count].surface() else {
             break;
@@ -2955,6 +3001,72 @@ mod tests {
             "最後の1文節は残すので commit は最大 len-1"
         );
         assert_eq!(p.committed_surface, "アイウエオ");
+    }
+
+    /// 安定性ゲート (難所 A・#229): 直前打鍵から読みが変わった先頭文節は確定しない。
+    #[test]
+    fn plan_live_commit_stable_blocks_unsettled_prefix() {
+        use super::plan_live_commit_stable;
+        // わたし(3)|の(1)|なまえ(3)|は(1)|なかの(3) = 11 字。閾値5 なら長さ条件では先頭3確定。
+        let segs = [
+            seg("わたし", "私"),
+            seg("の", "の"),
+            seg("なまえ", "名前"),
+            seg("は", "は"),
+            seg("なかの", "中野"),
+        ];
+
+        // 初回打鍵 (prev 空) → 安定前置 0 → 確定しない (長さ超過でも)。
+        assert_eq!(
+            plan_live_commit_stable(&segs, &[], 5),
+            LiveCommitPlan::default(),
+            "prev が無ければ安定前置 0 = 確定しない"
+        );
+
+        // 直前打鍵では先頭が別の切れ方だった (「わた」で切れていた) → 先頭文節が不安定 →
+        // 安定前置 0 なので確定しない。長さ条件は満たしていても安定ゲートで止まる。
+        let prev_unsettled = ["わた".to_string(), "しの".to_string(), "なまえ".to_string()];
+        assert_eq!(
+            plan_live_commit_stable(&segs, &prev_unsettled, 5),
+            LiveCommitPlan::default(),
+            "先頭の読みが直前と違う = 不安定 → 確定しない"
+        );
+
+        // 先頭2文節 (わたし・の) は直前打鍵と一致 (安定)、3つ目以降は未知/変化。
+        // 安定前置 = 2 なので、長さ条件が許しても最大 2 文節までしか確定しない。
+        let prev_settled2 = ["わたし".to_string(), "の".to_string()];
+        let p = plan_live_commit_stable(&segs, &prev_settled2, 5);
+        assert_eq!(
+            p.commit_count, 2,
+            "安定前置2で頭打ち (長さ条件単独なら3だが安定ゲートで2)"
+        );
+        assert_eq!(p.committed_surface, "私の");
+        assert_eq!(p.committed_reading_chars, 4);
+    }
+
+    /// 安定性ゲート: 先頭が全て安定なら長さ条件版と一致する (安定が確定を邪魔しない)。
+    #[test]
+    fn plan_live_commit_stable_matches_length_only_when_fully_settled() {
+        use super::{plan_live_commit, plan_live_commit_stable};
+        let segs = [
+            seg("わたし", "私"),
+            seg("の", "の"),
+            seg("なまえ", "名前"),
+            seg("は", "は"),
+            seg("なかの", "中野"),
+        ];
+        // 直前打鍵も同じ先頭4文節 (末尾だけ打鍵中) → 安定前置 ≥ len-1 → 長さ条件版と同じ。
+        let prev = [
+            "わたし".to_string(),
+            "の".to_string(),
+            "なまえ".to_string(),
+            "は".to_string(),
+        ];
+        assert_eq!(
+            plan_live_commit_stable(&segs, &prev, 5),
+            plan_live_commit(&segs, 5),
+            "先頭が全て安定なら長さ条件版と一致"
+        );
     }
 
     /// segmented_preferred: 単一文節は false、2 文節で nn 曖昧/訂正/辞書語が無ければ true。
