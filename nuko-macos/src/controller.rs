@@ -1375,6 +1375,8 @@ impl NukoInputController {
             let composing = !state.composition.is_empty() || !state.romaji.buffer().is_empty();
             state.is_composing = composing;
             // ライブ変換 ON なら推測漢字を inline 表示 (#229)。OFF / 子音途中は平仮名。
+            // (この経路は候補確定直後のリセット後の新規入力＝読みが短く確定計画 0 なので
+            //  左確定 commit_live_prefix は通常入力パスのみに配線し、ここには入れない。)
             let display = self.composing_display(&state);
             drop(state);
             if !passthrough.is_empty() {
@@ -1405,7 +1407,9 @@ impl NukoInputController {
 
         state.is_composing = true;
 
-        // ライブ変換 ON なら推測漢字を inline 表示 (#229)。OFF / 子音途中は平仮名。
+        // 左確定型ライブ変換 (#229 Stage 2a): 閾値超過分の先頭文節を確定し、窓を短く保つ。
+        self.commit_live_prefix(client, &mut state);
+        // ライブ変換 ON なら残りの未確定窓を推測漢字で inline 表示 (#229)。OFF / 子音途中は平仮名。
         let display = self.composing_display(&state);
         drop(state);
         Self::set_marked_text_on_client(client, &display);
@@ -1812,6 +1816,59 @@ impl NukoInputController {
                 insertText: &*ns_string,
                 replacementRange: rep_range
             ];
+        }
+    }
+
+    /// 左確定型ライブ変換 (#229 Stage 2a): `composition`(未確定読み) の**先頭文節**を、
+    /// 未確定窓が閾値を超えた分だけ確定する。macOS 標準/Google 型。
+    ///
+    /// ライブ変換が「読み全体を毎打鍵フル再デコード」する重さ・churn を、左を確定して
+    /// 窓を短く保つことで断つ。確定したら client に `insertText` し、`composition` 先頭から
+    /// その読みを取り除く (以後の Space/Enter/表示は残りの未確定窓だけに効く)。
+    ///
+    /// **確定は最終** (Backspace での引き戻しは Stage 2b)。確定しない条件:
+    /// ライブ OFF / ローマ字 buffer 非空 (子音入力途中) / composition 空 / 確定計画 0。
+    /// 分割に akaza が要るので非 akaza ビルドでは no-op。
+    ///
+    /// ⚠️ IMK 境界 (insertText) を触るので **実機 smoke 必須** (落とし穴 #9 の smoke ルール)。
+    fn commit_live_prefix(&self, client: &AnyObject, state: &mut crate::state::InputState) {
+        #[cfg(feature = "akaza")]
+        {
+            if !crate::state::live_conversion_enabled()
+                || !state.romaji.buffer().is_empty()
+                || state.composition.is_empty()
+            {
+                return;
+            }
+            let threshold = crate::state::live_commit_threshold();
+            let plan = with_engine(|e| {
+                e.convert_segmented(&state.composition)
+                    .ok()
+                    .flatten()
+                    .map(|seg| nuko_core::conversion::plan_live_commit(&seg.segments, threshold))
+            });
+            let Some(plan) = plan else {
+                return;
+            };
+            if plan.commit_count == 0 || plan.committed_surface.is_empty() {
+                return;
+            }
+            // 先頭文節を確定 (client に挿入) → composition 先頭から確定読みを除去。
+            Self::insert_text_on_client(client, &plan.committed_surface);
+            let remaining: String = state
+                .composition
+                .chars()
+                .skip(plan.committed_reading_chars)
+                .collect();
+            debug_log(&format!(
+                "live-commit: '{}' 確定 / 残り '{}'",
+                plan.committed_surface, remaining
+            ));
+            state.composition = remaining;
+        }
+        #[cfg(not(feature = "akaza"))]
+        {
+            let _ = (client, state);
         }
     }
 

@@ -956,6 +956,25 @@ pub fn toggle_live_conversion() -> bool {
     now_on
 }
 
+/// 左確定型ライブ変換 (#229 Stage 2) の確定閾値 (= 未確定のまま残す読みの最大文字数)。
+///
+/// app support dir の `LIVE_COMMIT_THRESHOLD` ファイルに整数が書いてあればそれを使い、
+/// 無ければ [`nuko_core::conversion::LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT`]。再ビルド無しで
+/// 調整・計測できるようにファイル方式にした (メンテナ要望 2026-12-23)。1 未満は既定に丸める。
+///
+/// `commit_live_prefix` (akaza で分割する左確定型ライブ変換) でしか使わないので feature gate
+/// する (非 akaza ビルドで dead_code にならないように。[[nuko-ime-crossplatform-clippy]])。
+#[cfg(feature = "akaza")]
+#[must_use]
+pub fn live_commit_threshold() -> usize {
+    let default = nuko_core::conversion::LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT;
+    nuko_app_support_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("LIVE_COMMIT_THRESHOLD")).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default)
+}
+
 /// 単語登録の永続辞書 (`~/…/nuko-ime/user_dict.json`) を起動時にロードする。
 ///
 /// ファイルが無くても path を設定するため、以後の [`register_word`] の保存が効く。
