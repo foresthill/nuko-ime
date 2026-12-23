@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "akaza")]
 use super::backend::LibakazaBackend;
+use super::{Candidate, CandidateList, CandidateSource, ConversionContext};
+// Segment は非 akaza でも使う (plan_live_commit は純粋関数で CI テスト対象)。
+use super::Segment;
 #[cfg(feature = "akaza")]
 use super::SegmentedConversion;
-use super::{Candidate, CandidateList, CandidateSource, ConversionContext};
 use crate::dictionary::DictionaryManager;
 use crate::error::{NukoError, Result};
 use crate::input::{to_halfwidth_katakana, to_katakana};
@@ -267,6 +269,75 @@ const USER_DICT_BOOST: i32 = 200_000;
 /// 「かな表示のまま」に degrade する (Space を押せば通常どおり変換される)。
 /// 値を上げるとより長い読みでもライブ推測が効くが、その分 1 打鍵の最悪レイテンシが伸びる。
 const LIVE_CONVERT_MAX_READING_CHARS: usize = 24;
+
+/// 左確定型ライブ変換 (#229 Stage 2) で、**未確定(ライブ)のまま残す読みの最大文字数**の既定値。
+///
+/// ライブ変換は「読み全体を毎打鍵フル再デコード」するため、未確定が伸びるほど
+/// どんどん重くなる (= `LIVE_CONVERT_MAX_READING_CHARS` の上限を入れた理由)。そこで
+/// macOS 標準/Google 日本語入力と同じく**左の安定した文節を確定していき、末尾の未確定
+/// 窓だけをライブ変換**する。この文字数を超えたら、超過分の先頭文節を確定して窓を縮める。
+///
+/// - 小さくすると: 窓が短く軽くなる/churn が減るが、早く確定しすぎて「あとで直したい左」が
+///   確定済みになりやすい (誤確定の取り消しは Backspace 復帰に頼る)。
+/// - 大きくすると: 誤確定は減るが、未確定窓が伸びて重くなる・左が後続入力で揺れやすい。
+///
+/// この値は調整・計測前提 (メンテナ要望 2026-12-23)。[`plan_live_commit`] は閾値を**引数**で
+/// 受け、runtime は controller 側の調整可能な値を渡す (Stage 2)。ここは既定値のみ。
+pub const LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT: usize = 8;
+
+/// 左確定型ライブ変換の「どこまで左を確定し、末尾をライブに残すか」の計画 ([`plan_live_commit`] の結果)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveCommitPlan {
+    /// 今このタイミングで確定する先頭文節数 (0 = まだ確定しない)。
+    pub commit_count: usize,
+    /// 確定する表層 (先頭 `commit_count` 文節の surface を連結したもの)。
+    pub committed_surface: String,
+    /// 確定する読みの文字数 (chars)。controller が composition 先頭からこの分を取り除く。
+    pub committed_reading_chars: usize,
+}
+
+/// 現在の未確定セグメンテーションから「左をどこまで確定するか」を決める純粋関数。
+///
+/// 末尾(未確定)の読みが `threshold_chars` 以内に収まるよう、**先頭の文節から最小限だけ**確定する。
+/// モデル不要の純粋ロジックなので CI でテストできる (surface は呼び出し側が持つ分割結果から取る)。
+///
+/// 不変条件:
+/// - **最後の 1 文節は必ずライブに残す** (まだ打鍵中＝最も境界が動く。全確定はしない)。
+/// - 全文の読みが `threshold_chars` 以内、または文節が 1 つ以下なら `commit_count = 0`。
+/// - 候補が空の文節に当たったらそこで確定を止める (surface が取れない = 確定できない)。
+#[must_use]
+pub fn plan_live_commit(segments: &[Segment], threshold_chars: usize) -> LiveCommitPlan {
+    // 文節 1 つ以下は常にライブ (確定しない)。
+    if segments.len() <= 1 {
+        return LiveCommitPlan::default();
+    }
+    let seg_chars: Vec<usize> = segments.iter().map(|s| s.reading.chars().count()).collect();
+    let total: usize = seg_chars.iter().sum();
+    // 未確定窓が閾値以内ならまだ確定しない。
+    if total <= threshold_chars {
+        return LiveCommitPlan::default();
+    }
+    // 末尾の未確定が threshold 以内になるまで先頭文節を確定。最後の 1 文節は残す。
+    let mut commit_count = 0;
+    let mut remaining = total;
+    let mut committed_surface = String::new();
+    let mut committed_reading_chars = 0;
+    while commit_count < segments.len() - 1 && remaining > threshold_chars {
+        // 候補が空 = surface 不明なら、ここで確定を止める (壊れた確定を避ける)。
+        let Some(surface) = segments[commit_count].surface() else {
+            break;
+        };
+        committed_surface.push_str(surface);
+        committed_reading_chars += seg_chars[commit_count];
+        remaining -= seg_chars[commit_count];
+        commit_count += 1;
+    }
+    LiveCommitPlan {
+        commit_count,
+        committed_surface,
+        committed_reading_chars,
+    }
+}
 
 /// 「ん + な行(な/に/ぬ/ね/の)」を「ん + 母音(あ/い/う/え/お)」に置換した **代替読み** を生成する。
 ///
@@ -2823,6 +2894,67 @@ mod tests {
         let at_cap: String = "あ".repeat(LIVE_CONVERT_MAX_READING_CHARS);
         let out = engine.live_convert(&at_cap, &ctx);
         assert!(!out.is_empty(), "上限ちょうどは通常どおり何か返す");
+    }
+
+    /// `plan_live_commit` 用の合成文節を作る (reading→surface の 1 候補だけ持たせる)。
+    fn seg(reading: &str, surface: &str) -> super::Segment {
+        super::Segment::new(reading, vec![Candidate::new(surface, reading)])
+    }
+
+    /// 左確定型ライブ変換 (#229 Stage 2) の確定計画が、閾値で正しく左を切り出す純粋ロジックの pin。
+    #[test]
+    fn plan_live_commit_keeps_window_under_threshold() {
+        use super::plan_live_commit;
+        // わたし(3)|の(1)|なまえ(3)|は(1)|なかの(3) = 計 11 字。
+        let segs = [
+            seg("わたし", "私"),
+            seg("の", "の"),
+            seg("なまえ", "名前"),
+            seg("は", "は"),
+            seg("なかの", "中野"),
+        ];
+
+        // 閾値 8: 末尾を 8 以内にするため先頭から確定。残り = は(1)+なかの(3)=4 になるまで。
+        // わたし(3)→残8, の(1)→残7...ではない: ループは「残り>閾値」の間だけ確定する。
+        //   残11>8 → わたし確定(残8), 残8>8 は false → 停止。commit=1。
+        let p = plan_live_commit(&segs, 8);
+        assert_eq!(
+            p.commit_count, 1,
+            "残り11>8: 先頭1文節だけ確定で残8に収まる"
+        );
+        assert_eq!(p.committed_surface, "私");
+        assert_eq!(p.committed_reading_chars, 3);
+
+        // 閾値 5: 残11>5→わたし(残8)>5→の(残7)>5→なまえ(残4)>5 false。commit=3。
+        let p = plan_live_commit(&segs, 5);
+        assert_eq!(p.commit_count, 3, "残りが5以内になるまで先頭3文節を確定");
+        assert_eq!(p.committed_surface, "私の名前");
+        assert_eq!(p.committed_reading_chars, 7);
+        // 残り(未確定) = は(1)+なかの(3) = 4 字 ≤ 5。
+
+        // 閾値 20: 全文 11 ≤ 20 なのでまだ確定しない。
+        assert_eq!(plan_live_commit(&segs, 20), LiveCommitPlan::default());
+    }
+
+    /// 不変条件: 最後の 1 文節は必ずライブに残す / 文節 1 つ以下は確定しない。
+    #[test]
+    fn plan_live_commit_always_keeps_last_segment_live() {
+        use super::plan_live_commit;
+        // 文節 1 つ → 確定しない (閾値を大きく超えていても)。
+        let one = [seg("ながいよみ", "長い読み")];
+        assert_eq!(plan_live_commit(&one, 1), LiveCommitPlan::default());
+
+        // 2 文節で両方とも閾値超級 → 先頭だけ確定、最後は残す (commit_count は len-1 まで)。
+        let two = [
+            seg("あいうえお", "アイウエオ"),
+            seg("かきくけこ", "カキクケコ"),
+        ];
+        let p = plan_live_commit(&two, 1);
+        assert_eq!(
+            p.commit_count, 1,
+            "最後の1文節は残すので commit は最大 len-1"
+        );
+        assert_eq!(p.committed_surface, "アイウエオ");
     }
 
     /// segmented_preferred: 単一文節は false、2 文節で nn 曖昧/訂正/辞書語が無ければ true。

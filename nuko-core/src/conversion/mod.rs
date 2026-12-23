@@ -15,7 +15,8 @@ pub use candidate::{Candidate, CandidateList, CandidateSource};
 pub use context::ConversionContext;
 pub use datetime::datetime_candidates;
 pub use engine::{
-    nn_alternate_readings, sentence_score, vowel_boundary_alternate_readings, ConversionEngine,
+    nn_alternate_readings, plan_live_commit, sentence_score, vowel_boundary_alternate_readings,
+    ConversionEngine, LiveCommitPlan, LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT,
 };
 pub use kyujitai::{kyujitai_variant, to_kyujitai};
 pub use segment::{Segment, SegmentedConversion};
