@@ -920,6 +920,14 @@ impl ConversionEngine {
         }
     }
 
+    /// 稼働中の訂正選好 (Layer 2) の件数。入力メニューのヘッダ表示に使う。
+    /// corrections.toml を毎回ロードせず、既にメモリにある稼働ストアから取るため
+    /// (メニュー組み立ての毎回ファイル parse を避ける、2026-12-24)。
+    #[must_use]
+    pub fn corrections_len(&self) -> usize {
+        self.corrections.len()
+    }
+
     /// Layer 2 訂正選好を設定する(変換時に該当候補へ bias)。
     pub fn set_corrections(&mut self, corrections: CorrectionStore) {
         tracing::info!(count = corrections.len(), "訂正選好 (Layer 2) を設定");

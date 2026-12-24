@@ -10,6 +10,7 @@
 //!
 //! 詳細設計: [`docs/LEARNING_ARCHITECTURE.md`](../../../docs/LEARNING_ARCHITECTURE.md)。
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -125,9 +126,16 @@ impl ObservationEvent {
 /// 観察ログ本体。追記のみ・ローカルのみ。
 ///
 /// `enabled = false` なら [`record`](Self::record) は完全な no-op(ファイルも作らない)。
+///
+/// `count_cache` は件数表示 ([`count`](Self::count)) を**全件 parse せず O(1)** にするための
+/// キャッシュ。巨大な observations.jsonl (実機で 30MB/15.5万件) を入力メニュー組み立てのたびに
+/// メインスレッドで全件 parse し「固まる」原因になっていたため導入 (2026-12-24)。真実源は 1 つ:
+/// 初回 `count()` で全件数を入れ、以後は `record()` が書き込み成功のたびに +1 する (= ドリフト
+/// しない)。thread_local の 1 インスタンスで使い回す前提 (使い捨てインスタンスでは効かない)。
 pub struct ObservationLog {
     enabled: bool,
     path: Option<PathBuf>,
+    count_cache: Cell<Option<usize>>,
 }
 
 impl ObservationLog {
@@ -139,6 +147,7 @@ impl ObservationLog {
         Self {
             enabled,
             path: Some(path.into()),
+            count_cache: Cell::new(None),
         }
     }
 
@@ -148,6 +157,7 @@ impl ObservationLog {
         Self {
             enabled: false,
             path: None,
+            count_cache: Cell::new(Some(0)),
         }
     }
 
@@ -179,6 +189,11 @@ impl ObservationLog {
             .append(true)
             .open(path)?;
         writeln!(file, "{line}")?;
+        // 件数キャッシュを増分 (既に算出済みのときだけ)。未算出 (None) なら次の
+        // count() が全件から求めるので触らない。1 record = 1 行追記に厳密対応。
+        if let Some(n) = self.count_cache.get() {
+            self.count_cache.set(Some(n + 1));
+        }
         Ok(())
     }
 
@@ -259,8 +274,23 @@ impl ObservationLog {
     }
 
     /// 記録件数(透明性 UI 用)。
+    ///
+    /// 初回だけ全件数を数え (壊れた行は除く = `read_all` と同義)、以後はキャッシュを返す。
+    /// 以降の `record()` がキャッシュを増分するので再 parse は不要。入力メニューの毎回 parse
+    /// による「固まる」を解消するための O(1) 化 (2026-12-24、`count_cache` の doc 参照)。
     pub fn count(&self) -> Result<usize> {
-        Ok(self.read_all()?.len())
+        if let Some(n) = self.count_cache.get() {
+            return Ok(n);
+        }
+        let n = self.read_all()?.len();
+        self.count_cache.set(Some(n));
+        Ok(n)
+    }
+
+    /// 件数キャッシュを破棄する (次の [`count`](Self::count) で全件から数え直す)。
+    /// `clear()` で全消去した後など、外部からファイルを書き換えたときに使う。
+    pub fn invalidate_count_cache(&self) {
+        self.count_cache.set(None);
     }
 
     /// 記録を全消去する(透明性: ユーザーがいつでも消せる)。
@@ -271,6 +301,7 @@ impl ObservationLog {
         if path.exists() {
             std::fs::remove_file(path)?;
         }
+        self.count_cache.set(Some(0));
         Ok(())
     }
 
@@ -282,6 +313,9 @@ impl ObservationLog {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        // ファイル内容を丸ごと置換するので件数キャッシュを新しい件数に合わせる
+        // (でないと count() が古い値を返す、2026-12-24)。
+        self.count_cache.set(Some(events.len()));
         if events.is_empty() {
             if path.exists() {
                 std::fs::remove_file(path)?;
@@ -438,6 +472,32 @@ mod tests {
         let after = log.read_all().unwrap();
         assert_eq!(after.len(), 1, "★ いって が消えて あす だけ残る");
         assert_eq!(after[0].reading(), "あす");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ★ 件数キャッシュ: 初回 count() で全件数を得たあと、record() が +1 し、
+    ///   clear()/rewrite() が整合する。全件 parse の繰り返しを避けるための O(1) 化 (2026-12-24)。
+    #[test]
+    fn count_is_cached_and_record_increments() {
+        let path = tmp_path("count-cache");
+        let _ = std::fs::remove_file(&path);
+        let log = ObservationLog::new(true, &path);
+        log.record(&ObservationEvent::commit("あ", "亜")).unwrap();
+        log.record(&ObservationEvent::commit("い", "伊")).unwrap();
+        // 初回 count() = 全件から 2 (以後キャッシュ)。
+        assert_eq!(log.count().unwrap(), 2);
+        // record() はキャッシュを増分する (再 parse 不要)。
+        log.record(&ObservationEvent::commit("う", "宇")).unwrap();
+        assert_eq!(log.count().unwrap(), 3);
+        // キャッシュ値がファイル実体と一致する (全件読み直しても同じ)。
+        assert_eq!(log.read_all().unwrap().len(), 3);
+        // rewrite はキャッシュを新件数へ合わせる。
+        log.rewrite(&[ObservationEvent::commit("え", "江")])
+            .unwrap();
+        assert_eq!(log.count().unwrap(), 1);
+        // clear は 0 に戻す。
+        log.clear().unwrap();
+        assert_eq!(log.count().unwrap(), 0);
         let _ = std::fs::remove_file(&path);
     }
 
