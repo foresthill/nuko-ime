@@ -355,6 +355,15 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 - observations.jsonl は dreaming 用に append 継続（relearn では全読みしない）。
 - ⚠️ `state.rs` の relearn / save 経路変更（#276-#278）。**実機 smoke 推奨**（打鍵→重くないか＋学習が従来どおり効くか。`./nuko-macos/scripts/smoke-test.sh`）。詳細は [`claudedocs/2026-12-17-input-lag-relearn-mainthread.md`](claudedocs/2026-12-17-input-lag-relearn-mainthread.md)。
 
+### 落とし穴: 入力メニュー組み立てでファイル I/O をするな（「固まる」主因・#288・2026-12-24）
+
+「前は実用的だったのに今は固まる・重い（ライブ変換OFFでも・ことえりでは軽い）」の**主因**。IMK はフォーカス移動等で**入力メニューを高頻度に組み直す**が、その `_build_menu`（controller.rs）→ `menu_status_line`（state.rs）が **observations.jsonl（実機 30MB・15.5万件）を毎回メインスレッドで全件 parse**（`ObservationLog::count()` = `read_all().len()`）し、さらに `corrections.toml`（513KB）も毎回 `load` していた。用途はヘッダの「観察N件・学習N選好」表示だけ。1回約200msが繰り返しメインを止める＝入力全体が固まる。**退行の正体はデータ肥大**（observations.jsonl が使用とともに成長。昔は小さくて軽かった）。賢さの代償でなく「毎回ゼロから全件計算する冗長」。切り分け: 別セッションの CPU 診断で最重スタックが `IMKInputController menu → NukoIME`、`bench_relearn` の read_all 実測 ≈200ms、コードで経路確認。
+
+- 根治: `ObservationLog` に件数キャッシュ `count_cache`。`count()` は初回だけ全件数→以後 **O(1)**、`record()` が書き込み毎に +1（真実源1つ＝ドリフトしない）、`rewrite()/clear()` も整合。`menu_status_line` は thread_local 観察ログのキャッシュ＋engine の `corrections_len`（メモリ内ストア）から取り、**メニュー組み立てでファイル I/O を一切しない**。pin=`count_is_cached_and_record_increments`。
+- **一般則**: メニュー経路（controller.rs）で**全件 parse / ファイル I/O をしない**。件数等はメモリに持ち記録時に更新する。`learning_status_text`（クリック時のみ）は on-demand なので corrections の load は許容だが観察件数はキャッシュ経由に。
+- ⚠️ controller.rs（メニュー組み立て）変更＝**マージ前 smoke 必須**（打鍵が軽いか・ヘッダ表示が正しいか）。
+- 計器 `nuko-core/examples/bench_live.rs`（ライブ変換の1打鍵コスト）を追加。詳細は memory [[nuko-ime-menu-fullparse-freeze]]。
+
 ### 変換レイテンシ: 毎 Space の重さは libakaza でなく #192 の投機的フル文変換（#280・2026-12-18）
 
 「ことえりより明らかに遅い・打つと止まる・他アプリも遅い」を**段階計測で特定**（推測せず `convert_segmented` の各段に時計を仕込んだ）。真因は **libakaza ではなく nuko の `pick_best_nn_alternate_segmentation`（#192 の「ん＋母音」文全体救済）**。13字で libakaza 本体 ~73ms に対し pick_best が ~290-535ms（本体の 4-7 倍）。

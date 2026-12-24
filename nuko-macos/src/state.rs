@@ -145,18 +145,18 @@ pub fn dreaming_history_text() -> String {
 
 /// メニューのヘッダに出す 1 行サマリ (例: "ぬこIME ・ 学習 42 選好 ・ 観察 1200 件（ON）")。
 ///
-/// `learning_status_text` と同じデータ源を参照するが、メニュー項目タイトル用に 1 行へ圧縮する。
-pub fn menu_status_line() -> String {
+/// **ファイル I/O を一切しない**こと (入力メニューは IMK によりフォーカス移動等で高頻度に
+/// 組み直され、ここで observations.jsonl(30MB) / corrections.toml を毎回 parse すると
+/// メインスレッドが数百ms止まり「固まる」原因になる、2026-12-24)。観察件数は thread_local の
+/// 観察ログのキャッシュ ([`ObservationLog::count`]) から O(1) で取り、選好数 `prefs` は
+/// 呼び出し側 (controller) が稼働エンジンのメモリ内ストアから渡す。
+#[must_use]
+pub fn menu_status_line(prefs: usize) -> String {
     let Some(dir) = nuko_app_support_dir() else {
         return "ぬこIME".to_string();
     };
     let enabled = dir.join("OBSERVE_ENABLED").exists();
-    let count = ObservationLog::new(true, dir.join("observations.jsonl"))
-        .count()
-        .unwrap_or(0);
-    let prefs = CorrectionStore::load(dir.join("corrections.toml"))
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let count = with_observation(|log| log.count().unwrap_or(0));
     let obs = if enabled { "ON" } else { "OFF" };
     format!("ぬこIME ・ 学習 {prefs} 選好 ・ 観察 {count} 件（{obs}）")
 }
@@ -168,9 +168,8 @@ pub fn learning_status_text() -> String {
         return "🐈 学習データの場所を取得できませんでした".to_string();
     };
     let enabled = dir.join("OBSERVE_ENABLED").exists();
-    let count = ObservationLog::new(true, dir.join("observations.jsonl"))
-        .count()
-        .unwrap_or(0);
+    // 観察件数は thread_local 観察ログのキャッシュから O(1) で取る (全件 parse を避ける)。
+    let count = with_observation(|log| log.count().unwrap_or(0));
     let store = CorrectionStore::load(dir.join("corrections.toml")).unwrap_or_default();
 
     let mut s = String::from("🐈 ぬこIME 学習状況\n");

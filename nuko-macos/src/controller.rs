@@ -550,7 +550,11 @@ impl NukoInputController {
         // として足す (動かない項目は置かない)。
 
         // ── ① 状態ヘッダ (無効化 = グレー表示。クリック不可の情報行) ──
-        let status = NSString::from_str(&crate::state::menu_status_line());
+        // 選好数は稼働エンジンのメモリ内ストアから取る (corrections.toml の毎回ロードを避ける)。
+        // 観察件数は menu_status_line 内で thread_local 観察ログのキャッシュから取る。
+        // = メニュー組み立てでファイル I/O をしない (「固まる」の主因を除去、2026-12-24)。
+        let prefs = with_engine(|e| e.corrections_len());
+        let status = NSString::from_str(&crate::state::menu_status_line(prefs));
         unsafe {
             let header = menu.addItemWithTitle_action_keyEquivalent(&status, None, &empty);
             header.setEnabled(false);

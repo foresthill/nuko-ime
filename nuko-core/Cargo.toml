@@ -62,3 +62,8 @@ harness = false
 [[example]]
 name = "bench_convert"
 required-features = ["akaza"]
+
+# ライブ変換の 1 打鍵あたりコスト計器。同じく with_libakaza を使うので akaza feature 必須。
+[[example]]
+name = "bench_live"
+required-features = ["akaza"]
