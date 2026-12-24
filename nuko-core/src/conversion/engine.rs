@@ -307,46 +307,61 @@ pub struct LiveCommitPlan {
 /// - 候補が空の文節に当たったらそこで確定を止める (surface が取れない = 確定できない)。
 ///
 /// 長さだけを見るので「まだ形成途中の文節」も超過すれば確定してしまう (= 誤確定になりやすい)。
-/// 安定性を重ねて誤確定と確定頻度を下げたい場合は [`plan_live_commit_stable`] を使う (難所 A・#229)。
+/// 安定性 (N打鍵連続で境界が変わらない) を重ねて誤確定・確定頻度を下げたい場合は、
+/// [`update_stability`] で安定した先頭長を求め [`plan_live_commit_capped`] に渡す (難所 A・#229)。
 #[must_use]
 pub fn plan_live_commit(segments: &[Segment], threshold_chars: usize) -> LiveCommitPlan {
     // 安定性ゲート無し (max_commit = 上限なし) = 従来どおり長さ条件だけ。
     plan_live_commit_capped(segments, threshold_chars, usize::MAX)
 }
 
-/// 安定性ゲート付きの左確定計画 (**長さ条件＋安定条件**。難所 A・#229 の本線)。
+/// 各先頭文節が「同じ読み境界で何打鍵連続したか」を更新し、**N打鍵安定の先頭長**を返す純粋関数
+/// (難所 A・#229 の本線)。返り値 = `(更新後の streak 列, N打鍵以上安定している先頭文節数)`。
 ///
-/// `prev_readings` は**直前の打鍵のセグメンテーションの読み列**。読みが直前打鍵から変わって
-/// いない**先頭文節だけ**を確定対象にする ([`plan_live_commit`] の長さ条件に「安定」を重ねる)。
+/// - `cur`: 今回の打鍵でのセグメンテーション読み列。
+/// - `prev`: 直前打鍵でのセグメンテーション読み列 (確定後に残った窓の分)。
+/// - `prev_streak`: 直前打鍵時点の各位置の連続安定打鍵数 (`prev` と同じ並び)。
+/// - `n`: 確定に必要な連続安定打鍵数 (1 = 直前打鍵と一致しただけで可、大きいほど慎重)。
 ///
-/// なぜ: 長さ条件だけだと、まだ打鍵中で境界が動いている文節を超過しただけで確定してしまい
-/// 誤確定になる。直前打鍵と読みが一致する先頭文節＝境界が落ち着いた所だけ確定すれば、
-/// ①誤確定が減り ②確定 (insertText) の発火が境界安定まで遅れる (重いアプリでの marked/insert
-/// 割り込みを減らす。難所 C の崩壊対策)。
+/// `streak[i]` = **位置 i の読みが先頭から連続一致したまま何回続いたか**。先頭から `prev` と
+/// 読みが一致する間は `prev_streak[i] + 1`、境界が変わった位置以降は `0` (= 今回初出・未安定)。
+/// 「まだ打鍵中の末尾文節」は読みが毎回伸びて一致しないので streak 0 に留まり、N によらず確定
+/// 対象にならない (加えて [`plan_live_commit_capped`] が最後の 1 文節を必ず残す)。
 ///
-/// 初回打鍵 (`prev_readings` 空) は安定前置 0 = 確定しない。
+/// なぜ: 長さ条件だけだと、まだ境界が動いている文節を超過しただけで確定してしまい誤確定になる。
+/// 「確度の高い単語ごと」= N 打鍵連続で境界が固まった先頭文節だけ確定すれば、①誤確定が減り
+/// ②確定 (insertText) の発火が境界安定まで遅れる (重いアプリでの marked/insert 割り込みを減らす)。
 #[must_use]
-pub fn plan_live_commit_stable(
-    segments: &[Segment],
-    prev_readings: &[String],
-    threshold_chars: usize,
-) -> LiveCommitPlan {
-    let stable = stable_prefix_len(segments, prev_readings);
-    plan_live_commit_capped(segments, threshold_chars, stable)
+pub fn update_stability(
+    cur: &[String],
+    prev: &[String],
+    prev_streak: &[u32],
+    n: u32,
+) -> (Vec<u32>, usize) {
+    let mut streak = Vec::with_capacity(cur.len());
+    let mut matched = true;
+    for (i, reading) in cur.iter().enumerate() {
+        // 先頭から連続して直前打鍵と読みが一致する間だけ streak を伸ばす。
+        let same = matched && prev.get(i).is_some_and(|p| p == reading);
+        if same {
+            streak.push(prev_streak.get(i).copied().unwrap_or(0) + 1);
+        } else {
+            matched = false;
+            streak.push(0); // 今回初出 / 境界が変わった = まだ安定していない。
+        }
+    }
+    // 先頭から「n 打鍵以上安定」が連続する長さ。
+    let n_stable = streak.iter().take_while(|&&s| s >= n).count();
+    (streak, n_stable)
 }
 
-/// `segments` と `prev_readings` の**先頭から読みが完全一致する文節数** (安定した先頭長)。
-fn stable_prefix_len(segments: &[Segment], prev_readings: &[String]) -> usize {
-    segments
-        .iter()
-        .zip(prev_readings.iter())
-        .take_while(|(s, prev)| s.reading == **prev)
-        .count()
-}
-
-/// [`plan_live_commit`] / [`plan_live_commit_stable`] の共通本体。
-/// `max_commit` = 確定してよい先頭文節数の上限 (安定性ゲート。長さ条件版は `usize::MAX`)。
-fn plan_live_commit_capped(
+/// 左確定計画の共通本体。`max_commit` = 確定してよい先頭文節数の上限 (安定性ゲート)。
+///
+/// 長さ条件版 [`plan_live_commit`] は `usize::MAX`、N打鍵安定版は [`update_stability`] の
+/// `n_stable` を渡す。実際の確定数は「長さ条件を満たすまで」「最後の 1 文節は必ず残す (len-1)」
+/// 「`max_commit`」の最小になる。
+#[must_use]
+pub fn plan_live_commit_capped(
     segments: &[Segment],
     threshold_chars: usize,
     max_commit: usize,
@@ -3003,10 +3018,53 @@ mod tests {
         assert_eq!(p.committed_surface, "アイウエオ");
     }
 
-    /// 安定性ゲート (難所 A・#229): 直前打鍵から読みが変わった先頭文節は確定しない。
+    /// N打鍵安定 (難所 A・#229): streak 更新と「N 打鍵以上安定した先頭長」。
     #[test]
-    fn plan_live_commit_stable_blocks_unsettled_prefix() {
-        use super::plan_live_commit_stable;
+    fn update_stability_counts_consecutive_unchanged_prefix() {
+        use super::update_stability;
+        let r = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // 初回打鍵: prev も streak も空 → 全位置 streak 0、N=2 の安定前置 0。
+        let cur = r(&["わたし", "の", "な"]);
+        let (streak, n_stable) = update_stability(&cur, &[], &[], 2);
+        assert_eq!(streak, vec![0, 0, 0], "初出は未安定 (streak 0)");
+        assert_eq!(n_stable, 0, "初回打鍵は何も確定しない");
+
+        // 2打鍵目: 先頭2文節 (わたし・の) が直前と一致、末尾は伸びて別物。
+        // streak = [0+1, 0+1, 0] = [1,1,0]。N=2 の安定前置 = 0 (まだ 1 打鍵しか安定していない)。
+        let cur2 = r(&["わたし", "の", "なまえ"]);
+        let (streak2, n_stable2) = update_stability(&cur2, &cur, &streak, 2);
+        assert_eq!(streak2, vec![1, 1, 0]);
+        assert_eq!(n_stable2, 0, "1打鍵安定では N=2 の確度に届かない");
+
+        // 3打鍵目: 先頭2文節がさらに一致 → streak = [2,2,0]。N=2 の安定前置 = 2。
+        let cur3 = r(&["わたし", "の", "なまえは"]);
+        let (streak3, n_stable3) = update_stability(&cur3, &cur2, &streak2, 2);
+        assert_eq!(streak3, vec![2, 2, 0]);
+        assert_eq!(n_stable3, 2, "2打鍵連続で安定した先頭2文節が確定可能に");
+
+        // 境界が途中で変わると、その位置以降は streak リセット (先頭だけ安定維持)。
+        let cur4 = r(&["わたし", "のな", "まえ"]);
+        let (streak4, n_stable4) = update_stability(&cur4, &cur3, &streak3, 2);
+        assert_eq!(streak4, vec![3, 0, 0], "位置1の読みが変わったので以降 0");
+        assert_eq!(n_stable4, 1, "安定は先頭1文節だけに縮む");
+    }
+
+    /// N=1 の update_stability は「直前打鍵と一致した先頭長」= 1打鍵安定に一致する。
+    #[test]
+    fn update_stability_n1_is_single_keystroke_match() {
+        use super::update_stability;
+        let r = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let prev = r(&["わたし", "の", "なまえ"]);
+        let cur = r(&["わたし", "の", "なまえは"]); // 先頭2が一致
+        let (_streak, n_stable) = update_stability(&cur, &prev, &[1, 1, 0], 1);
+        assert_eq!(n_stable, 2, "N=1 は直前一致した先頭長 (=2)");
+    }
+
+    /// 安定した先頭長を cap に渡すと、長さ条件と cap の小さい方で頭打ちになる。
+    #[test]
+    fn plan_live_commit_capped_respects_stability_cap() {
+        use super::plan_live_commit_capped;
         // わたし(3)|の(1)|なまえ(3)|は(1)|なかの(3) = 11 字。閾値5 なら長さ条件では先頭3確定。
         let segs = [
             seg("わたし", "私"),
@@ -3015,57 +3073,77 @@ mod tests {
             seg("は", "は"),
             seg("なかの", "中野"),
         ];
-
-        // 初回打鍵 (prev 空) → 安定前置 0 → 確定しない (長さ超過でも)。
+        // 安定前置 0 → 確定しない (長さ超過でも)。
         assert_eq!(
-            plan_live_commit_stable(&segs, &[], 5),
+            plan_live_commit_capped(&segs, 5, 0),
             LiveCommitPlan::default(),
-            "prev が無ければ安定前置 0 = 確定しない"
+            "安定前置 0 = 確定しない"
         );
-
-        // 直前打鍵では先頭が別の切れ方だった (「わた」で切れていた) → 先頭文節が不安定 →
-        // 安定前置 0 なので確定しない。長さ条件は満たしていても安定ゲートで止まる。
-        let prev_unsettled = ["わた".to_string(), "しの".to_string(), "なまえ".to_string()];
-        assert_eq!(
-            plan_live_commit_stable(&segs, &prev_unsettled, 5),
-            LiveCommitPlan::default(),
-            "先頭の読みが直前と違う = 不安定 → 確定しない"
-        );
-
-        // 先頭2文節 (わたし・の) は直前打鍵と一致 (安定)、3つ目以降は未知/変化。
-        // 安定前置 = 2 なので、長さ条件が許しても最大 2 文節までしか確定しない。
-        let prev_settled2 = ["わたし".to_string(), "の".to_string()];
-        let p = plan_live_commit_stable(&segs, &prev_settled2, 5);
-        assert_eq!(
-            p.commit_count, 2,
-            "安定前置2で頭打ち (長さ条件単独なら3だが安定ゲートで2)"
-        );
+        // 安定前置 2 → 長さ条件が3を許しても2で頭打ち。
+        let p = plan_live_commit_capped(&segs, 5, 2);
+        assert_eq!(p.commit_count, 2, "cap 2 で頭打ち (長さ単独なら3)");
         assert_eq!(p.committed_surface, "私の");
         assert_eq!(p.committed_reading_chars, 4);
+        // 安定前置が十分大きければ長さ条件版と一致。
+        assert_eq!(
+            plan_live_commit_capped(&segs, 5, usize::MAX),
+            super::plan_live_commit(&segs, 5),
+            "cap が十分大きければ長さ条件版と一致"
+        );
     }
 
-    /// 安定性ゲート: 先頭が全て安定なら長さ条件版と一致する (安定が確定を邪魔しない)。
+    /// ライブ変換が「1文節ずつ確定されていく」こと (難所 A・#229) を、実機 controller の
+    /// 毎打鍵ループ (update_stability → plan_live_commit_capped → 確定分だけ窓を前へ) と
+    /// 同じ手順でシミュレートして pin する。安定タイパーが あ・い・う・え・お を 1 文字ずつ
+    /// 打つと、各文節が N=2 打鍵安定した時点で**一度に 1 文節だけ**確定される。
     #[test]
-    fn plan_live_commit_stable_matches_length_only_when_fully_settled() {
-        use super::{plan_live_commit, plan_live_commit_stable};
-        let segs = [
-            seg("わたし", "私"),
-            seg("の", "の"),
-            seg("なまえ", "名前"),
-            seg("は", "は"),
-            seg("なかの", "中野"),
-        ];
-        // 直前打鍵も同じ先頭4文節 (末尾だけ打鍵中) → 安定前置 ≥ len-1 → 長さ条件版と同じ。
-        let prev = [
-            "わたし".to_string(),
-            "の".to_string(),
-            "なまえ".to_string(),
-            "は".to_string(),
-        ];
+    fn live_commit_commits_one_segment_at_a_time() {
+        use super::{plan_live_commit_capped, update_stability};
+        let surf = |r: &'static str| -> &'static str {
+            match r {
+                "あ" => "ア",
+                "い" => "イ",
+                "う" => "ウ",
+                "え" => "エ",
+                "お" => "オ",
+                _ => r,
+            }
+        };
+        const N: u32 = 2; // 2 打鍵連続で安定したら確定 (確度の高い単語だけ)。
+        const THRESHOLD: usize = 1; // 未確定窓を短く保ち、安定しだい確定させる。
+
+        let typed = ["あ", "い", "う", "え", "お"];
+        let mut window: Vec<&str> = Vec::new(); // 現在の未確定窓 (読み列)
+        let mut prev_readings: Vec<String> = Vec::new();
+        let mut prev_streak: Vec<u32> = Vec::new();
+        let mut committed: Vec<String> = Vec::new();
+
+        for ch in typed {
+            window.push(ch); // 新しい 1 文字 = 末尾に新文節 (安定タイパーは再分割しない)
+            let segs: Vec<super::Segment> = window.iter().map(|r| seg(r, surf(r))).collect();
+            let cur: Vec<String> = window.iter().map(|r| (*r).to_string()).collect();
+            let (streak, n_stable) = update_stability(&cur, &prev_readings, &prev_streak, N);
+            let plan = plan_live_commit_capped(&segs, THRESHOLD, n_stable);
+            if plan.commit_count > 0 {
+                assert_eq!(
+                    plan.commit_count, 1,
+                    "確定は常に 1 文節ずつ (いきなり複数は無し)"
+                );
+                committed.push(plan.committed_surface.clone());
+                window.drain(0..plan.commit_count);
+                prev_readings = cur[plan.commit_count..].to_vec();
+                prev_streak = streak[plan.commit_count..].to_vec();
+            } else {
+                prev_readings = cur;
+                prev_streak = streak;
+            }
+        }
+
+        // あ→(2打鍵安定)→ア, い→イ, う→ウ の順に 1 つずつ確定。え・お はまだ窓に残る。
         assert_eq!(
-            plan_live_commit_stable(&segs, &prev, 5),
-            plan_live_commit(&segs, 5),
-            "先頭が全て安定なら長さ条件版と一致"
+            committed,
+            vec!["ア", "イ", "ウ"],
+            "先頭から確度順に 1 文節ずつ確定されていく"
         );
     }
 

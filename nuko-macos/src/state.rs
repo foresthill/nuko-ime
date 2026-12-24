@@ -975,6 +975,23 @@ pub fn live_commit_threshold() -> usize {
         .unwrap_or(default)
 }
 
+/// 左確定型ライブ変換 (#229 Stage 2・難所 A) の **N打鍵安定しきい値**。
+///
+/// 先頭文節を確定するのに必要な「境界が変わらず連続した打鍵数」。大きいほど慎重 (確度の高い
+/// 単語だけ確定)・小さいほど早く確定。1 = 直前打鍵と一致しただけで確定 (いきなり感が出る)。
+/// app support dir の `LIVE_COMMIT_STABILITY` ファイルに整数が書いてあればそれを使い、無ければ
+/// 既定 2 (少し慎重め。メンテナ要望 2026-12-24)。再ビルド無しで調整・計測できる。1 未満は 1 に丸める。
+#[cfg(feature = "akaza")]
+#[must_use]
+pub fn live_commit_stability() -> u32 {
+    const DEFAULT: u32 = 2;
+    nuko_app_support_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("LIVE_COMMIT_STABILITY")).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT)
+}
+
 /// 単語登録の永続辞書 (`~/…/nuko-ime/user_dict.json`) を起動時にロードする。
 ///
 /// ファイルが無くても path を設定するため、以後の [`register_word`] の保存が効く。
@@ -2289,10 +2306,14 @@ pub struct InputState {
     pub fkey_alnum_stage: u8,
     /// 左確定型ライブ変換 (#229 Stage 2) の **直前打鍵の未確定窓セグメンテーション読み列**。
     ///
-    /// `commit_live_prefix` が [`nuko_core::conversion::plan_live_commit_stable`] に渡し、
-    /// 「直前打鍵から読み境界が変わっていない先頭文節だけ確定」する安定性ゲートに使う
-    /// (難所 A)。毎打鍵、確定後に残った窓のセグメンテーション読みで更新する。reset で空に。
+    /// `commit_live_prefix` が [`nuko_core::conversion::update_stability`] に渡す、直前打鍵の
+    /// 未確定窓セグメンテーション読み列。N打鍵安定ゲート (難所 A) の比較基準。毎打鍵、確定後に
+    /// 残った窓の読みで更新する。reset で空に。[`prev_live_stable`](Self::prev_live_stable) と対。
     pub prev_live_readings: Vec<String>,
+    /// `prev_live_readings` と同じ並びの **連続安定打鍵数** (各先頭文節が境界を変えず続いた回数)。
+    /// [`nuko_core::conversion::update_stability`] が毎打鍵更新し、N 打鍵以上安定した先頭文節だけ
+    /// を確定対象にする。確定したぶんは前へシフトして保持。reset で空に。
+    pub prev_live_stable: Vec<u32>,
     // 注: 「かな」キー押下時刻は controller 横断で効かせる必要があるため
     // InputState (per-controller ivar) ではなく thread_local `LAST_KANA_PRESS`
     // (このファイル上部) で保持する。落とし穴 #4 (controller 複数生成) 対策。
@@ -2313,6 +2334,7 @@ impl InputState {
             raw_input: String::new(),
             fkey_alnum_stage: 0,
             prev_live_readings: Vec::new(),
+            prev_live_stable: Vec::new(),
         }
     }
 
@@ -2327,6 +2349,7 @@ impl InputState {
         self.fkey_alnum_stage = 0;
         self.segment_resized = false;
         self.prev_live_readings.clear();
+        self.prev_live_stable.clear();
     }
 
     /// 変換結果が存在するか (`candidates` か `segmented` のどちらかが Some)
