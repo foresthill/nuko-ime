@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "akaza")]
 use super::backend::LibakazaBackend;
+use super::{Candidate, CandidateList, CandidateSource, ConversionContext};
+// Segment は非 akaza でも使う (plan_live_commit は純粋関数で CI テスト対象)。
+use super::Segment;
 #[cfg(feature = "akaza")]
 use super::SegmentedConversion;
-use super::{Candidate, CandidateList, CandidateSource, ConversionContext};
 use crate::dictionary::DictionaryManager;
 use crate::error::{NukoError, Result};
 use crate::input::{to_halfwidth_katakana, to_katakana};
@@ -267,6 +269,136 @@ const USER_DICT_BOOST: i32 = 200_000;
 /// 「かな表示のまま」に degrade する (Space を押せば通常どおり変換される)。
 /// 値を上げるとより長い読みでもライブ推測が効くが、その分 1 打鍵の最悪レイテンシが伸びる。
 const LIVE_CONVERT_MAX_READING_CHARS: usize = 24;
+
+/// 左確定型ライブ変換 (#229 Stage 2) で、**未確定(ライブ)のまま残す読みの最大文字数**の既定値。
+///
+/// ライブ変換は「読み全体を毎打鍵フル再デコード」するため、未確定が伸びるほど
+/// どんどん重くなる (= `LIVE_CONVERT_MAX_READING_CHARS` の上限を入れた理由)。そこで
+/// macOS 標準/Google 日本語入力と同じく**左の安定した文節を確定していき、末尾の未確定
+/// 窓だけをライブ変換**する。この文字数を超えたら、超過分の先頭文節を確定して窓を縮める。
+///
+/// - 小さくすると: 窓が短く軽くなる/churn が減るが、早く確定しすぎて「あとで直したい左」が
+///   確定済みになりやすい (誤確定の取り消しは Backspace 復帰に頼る)。
+/// - 大きくすると: 誤確定は減るが、未確定窓が伸びて重くなる・左が後続入力で揺れやすい。
+///
+/// この値は調整・計測前提 (メンテナ要望 2026-12-23)。[`plan_live_commit`] は閾値を**引数**で
+/// 受け、runtime は controller 側の調整可能な値を渡す (Stage 2)。ここは既定値のみ。
+pub const LIVE_COMMIT_THRESHOLD_CHARS_DEFAULT: usize = 8;
+
+/// 左確定型ライブ変換の「どこまで左を確定し、末尾をライブに残すか」の計画 ([`plan_live_commit`] の結果)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveCommitPlan {
+    /// 今このタイミングで確定する先頭文節数 (0 = まだ確定しない)。
+    pub commit_count: usize,
+    /// 確定する表層 (先頭 `commit_count` 文節の surface を連結したもの)。
+    pub committed_surface: String,
+    /// 確定する読みの文字数 (chars)。controller が composition 先頭からこの分を取り除く。
+    pub committed_reading_chars: usize,
+}
+
+/// 現在の未確定セグメンテーションから「左をどこまで確定するか」を決める純粋関数 (**長さ条件のみ**)。
+///
+/// 末尾(未確定)の読みが `threshold_chars` 以内に収まるよう、**先頭の文節から最小限だけ**確定する。
+/// モデル不要の純粋ロジックなので CI でテストできる (surface は呼び出し側が持つ分割結果から取る)。
+///
+/// 不変条件:
+/// - **最後の 1 文節は必ずライブに残す** (まだ打鍵中＝最も境界が動く。全確定はしない)。
+/// - 全文の読みが `threshold_chars` 以内、または文節が 1 つ以下なら `commit_count = 0`。
+/// - 候補が空の文節に当たったらそこで確定を止める (surface が取れない = 確定できない)。
+///
+/// 長さだけを見るので「まだ形成途中の文節」も超過すれば確定してしまう (= 誤確定になりやすい)。
+/// 安定性 (N打鍵連続で境界が変わらない) を重ねて誤確定・確定頻度を下げたい場合は、
+/// [`update_stability`] で安定した先頭長を求め [`plan_live_commit_capped`] に渡す (難所 A・#229)。
+#[must_use]
+pub fn plan_live_commit(segments: &[Segment], threshold_chars: usize) -> LiveCommitPlan {
+    // 安定性ゲート無し (max_commit = 上限なし) = 従来どおり長さ条件だけ。
+    plan_live_commit_capped(segments, threshold_chars, usize::MAX)
+}
+
+/// 各先頭文節が「同じ読み境界で何打鍵連続したか」を更新し、**N打鍵安定の先頭長**を返す純粋関数
+/// (難所 A・#229 の本線)。返り値 = `(更新後の streak 列, N打鍵以上安定している先頭文節数)`。
+///
+/// - `cur`: 今回の打鍵でのセグメンテーション読み列。
+/// - `prev`: 直前打鍵でのセグメンテーション読み列 (確定後に残った窓の分)。
+/// - `prev_streak`: 直前打鍵時点の各位置の連続安定打鍵数 (`prev` と同じ並び)。
+/// - `n`: 確定に必要な連続安定打鍵数 (1 = 直前打鍵と一致しただけで可、大きいほど慎重)。
+///
+/// `streak[i]` = **位置 i の読みが先頭から連続一致したまま何回続いたか**。先頭から `prev` と
+/// 読みが一致する間は `prev_streak[i] + 1`、境界が変わった位置以降は `0` (= 今回初出・未安定)。
+/// 「まだ打鍵中の末尾文節」は読みが毎回伸びて一致しないので streak 0 に留まり、N によらず確定
+/// 対象にならない (加えて [`plan_live_commit_capped`] が最後の 1 文節を必ず残す)。
+///
+/// なぜ: 長さ条件だけだと、まだ境界が動いている文節を超過しただけで確定してしまい誤確定になる。
+/// 「確度の高い単語ごと」= N 打鍵連続で境界が固まった先頭文節だけ確定すれば、①誤確定が減り
+/// ②確定 (insertText) の発火が境界安定まで遅れる (重いアプリでの marked/insert 割り込みを減らす)。
+#[must_use]
+pub fn update_stability(
+    cur: &[String],
+    prev: &[String],
+    prev_streak: &[u32],
+    n: u32,
+) -> (Vec<u32>, usize) {
+    let mut streak = Vec::with_capacity(cur.len());
+    let mut matched = true;
+    for (i, reading) in cur.iter().enumerate() {
+        // 先頭から連続して直前打鍵と読みが一致する間だけ streak を伸ばす。
+        let same = matched && prev.get(i).is_some_and(|p| p == reading);
+        if same {
+            streak.push(prev_streak.get(i).copied().unwrap_or(0) + 1);
+        } else {
+            matched = false;
+            streak.push(0); // 今回初出 / 境界が変わった = まだ安定していない。
+        }
+    }
+    // 先頭から「n 打鍵以上安定」が連続する長さ。
+    let n_stable = streak.iter().take_while(|&&s| s >= n).count();
+    (streak, n_stable)
+}
+
+/// 左確定計画の共通本体。`max_commit` = 確定してよい先頭文節数の上限 (安定性ゲート)。
+///
+/// 長さ条件版 [`plan_live_commit`] は `usize::MAX`、N打鍵安定版は [`update_stability`] の
+/// `n_stable` を渡す。実際の確定数は「長さ条件を満たすまで」「最後の 1 文節は必ず残す (len-1)」
+/// 「`max_commit`」の最小になる。
+#[must_use]
+pub fn plan_live_commit_capped(
+    segments: &[Segment],
+    threshold_chars: usize,
+    max_commit: usize,
+) -> LiveCommitPlan {
+    // 文節 1 つ以下は常にライブ (確定しない)。
+    if segments.len() <= 1 {
+        return LiveCommitPlan::default();
+    }
+    let seg_chars: Vec<usize> = segments.iter().map(|s| s.reading.chars().count()).collect();
+    let total: usize = seg_chars.iter().sum();
+    // 未確定窓が閾値以内ならまだ確定しない。
+    if total <= threshold_chars {
+        return LiveCommitPlan::default();
+    }
+    // 末尾の未確定が threshold 以内になるまで先頭文節を確定。
+    // 上限は「最後の 1 文節は必ず残す (len-1)」と「安定した先頭長 (max_commit)」の小さい方。
+    let limit = max_commit.min(segments.len() - 1);
+    let mut commit_count = 0;
+    let mut remaining = total;
+    let mut committed_surface = String::new();
+    let mut committed_reading_chars = 0;
+    while commit_count < limit && remaining > threshold_chars {
+        // 候補が空 = surface 不明なら、ここで確定を止める (壊れた確定を避ける)。
+        let Some(surface) = segments[commit_count].surface() else {
+            break;
+        };
+        committed_surface.push_str(surface);
+        committed_reading_chars += seg_chars[commit_count];
+        remaining -= seg_chars[commit_count];
+        commit_count += 1;
+    }
+    LiveCommitPlan {
+        commit_count,
+        committed_surface,
+        committed_reading_chars,
+    }
+}
 
 /// 「ん + な行(な/に/ぬ/ね/の)」を「ん + 母音(あ/い/う/え/お)」に置換した **代替読み** を生成する。
 ///
@@ -2831,6 +2963,196 @@ mod tests {
         let at_cap: String = "あ".repeat(LIVE_CONVERT_MAX_READING_CHARS);
         let out = engine.live_convert(&at_cap, &ctx);
         assert!(!out.is_empty(), "上限ちょうどは通常どおり何か返す");
+    }
+
+    /// `plan_live_commit` 用の合成文節を作る (reading→surface の 1 候補だけ持たせる)。
+    fn seg(reading: &str, surface: &str) -> super::Segment {
+        super::Segment::new(reading, vec![Candidate::new(surface, reading)])
+    }
+
+    /// 左確定型ライブ変換 (#229 Stage 2) の確定計画が、閾値で正しく左を切り出す純粋ロジックの pin。
+    #[test]
+    fn plan_live_commit_keeps_window_under_threshold() {
+        use super::plan_live_commit;
+        // わたし(3)|の(1)|なまえ(3)|は(1)|なかの(3) = 計 11 字。
+        let segs = [
+            seg("わたし", "私"),
+            seg("の", "の"),
+            seg("なまえ", "名前"),
+            seg("は", "は"),
+            seg("なかの", "中野"),
+        ];
+
+        // 閾値 8: 末尾を 8 以内にするため先頭から確定。残り = は(1)+なかの(3)=4 になるまで。
+        // わたし(3)→残8, の(1)→残7...ではない: ループは「残り>閾値」の間だけ確定する。
+        //   残11>8 → わたし確定(残8), 残8>8 は false → 停止。commit=1。
+        let p = plan_live_commit(&segs, 8);
+        assert_eq!(
+            p.commit_count, 1,
+            "残り11>8: 先頭1文節だけ確定で残8に収まる"
+        );
+        assert_eq!(p.committed_surface, "私");
+        assert_eq!(p.committed_reading_chars, 3);
+
+        // 閾値 5: 残11>5→わたし(残8)>5→の(残7)>5→なまえ(残4)>5 false。commit=3。
+        let p = plan_live_commit(&segs, 5);
+        assert_eq!(p.commit_count, 3, "残りが5以内になるまで先頭3文節を確定");
+        assert_eq!(p.committed_surface, "私の名前");
+        assert_eq!(p.committed_reading_chars, 7);
+        // 残り(未確定) = は(1)+なかの(3) = 4 字 ≤ 5。
+
+        // 閾値 20: 全文 11 ≤ 20 なのでまだ確定しない。
+        assert_eq!(plan_live_commit(&segs, 20), LiveCommitPlan::default());
+    }
+
+    /// 不変条件: 最後の 1 文節は必ずライブに残す / 文節 1 つ以下は確定しない。
+    #[test]
+    fn plan_live_commit_always_keeps_last_segment_live() {
+        use super::plan_live_commit;
+        // 文節 1 つ → 確定しない (閾値を大きく超えていても)。
+        let one = [seg("ながいよみ", "長い読み")];
+        assert_eq!(plan_live_commit(&one, 1), LiveCommitPlan::default());
+
+        // 2 文節で両方とも閾値超級 → 先頭だけ確定、最後は残す (commit_count は len-1 まで)。
+        let two = [
+            seg("あいうえお", "アイウエオ"),
+            seg("かきくけこ", "カキクケコ"),
+        ];
+        let p = plan_live_commit(&two, 1);
+        assert_eq!(
+            p.commit_count, 1,
+            "最後の1文節は残すので commit は最大 len-1"
+        );
+        assert_eq!(p.committed_surface, "アイウエオ");
+    }
+
+    /// N打鍵安定 (難所 A・#229): streak 更新と「N 打鍵以上安定した先頭長」。
+    #[test]
+    fn update_stability_counts_consecutive_unchanged_prefix() {
+        use super::update_stability;
+        let r = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // 初回打鍵: prev も streak も空 → 全位置 streak 0、N=2 の安定前置 0。
+        let cur = r(&["わたし", "の", "な"]);
+        let (streak, n_stable) = update_stability(&cur, &[], &[], 2);
+        assert_eq!(streak, vec![0, 0, 0], "初出は未安定 (streak 0)");
+        assert_eq!(n_stable, 0, "初回打鍵は何も確定しない");
+
+        // 2打鍵目: 先頭2文節 (わたし・の) が直前と一致、末尾は伸びて別物。
+        // streak = [0+1, 0+1, 0] = [1,1,0]。N=2 の安定前置 = 0 (まだ 1 打鍵しか安定していない)。
+        let cur2 = r(&["わたし", "の", "なまえ"]);
+        let (streak2, n_stable2) = update_stability(&cur2, &cur, &streak, 2);
+        assert_eq!(streak2, vec![1, 1, 0]);
+        assert_eq!(n_stable2, 0, "1打鍵安定では N=2 の確度に届かない");
+
+        // 3打鍵目: 先頭2文節がさらに一致 → streak = [2,2,0]。N=2 の安定前置 = 2。
+        let cur3 = r(&["わたし", "の", "なまえは"]);
+        let (streak3, n_stable3) = update_stability(&cur3, &cur2, &streak2, 2);
+        assert_eq!(streak3, vec![2, 2, 0]);
+        assert_eq!(n_stable3, 2, "2打鍵連続で安定した先頭2文節が確定可能に");
+
+        // 境界が途中で変わると、その位置以降は streak リセット (先頭だけ安定維持)。
+        let cur4 = r(&["わたし", "のな", "まえ"]);
+        let (streak4, n_stable4) = update_stability(&cur4, &cur3, &streak3, 2);
+        assert_eq!(streak4, vec![3, 0, 0], "位置1の読みが変わったので以降 0");
+        assert_eq!(n_stable4, 1, "安定は先頭1文節だけに縮む");
+    }
+
+    /// N=1 の update_stability は「直前打鍵と一致した先頭長」= 1打鍵安定に一致する。
+    #[test]
+    fn update_stability_n1_is_single_keystroke_match() {
+        use super::update_stability;
+        let r = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let prev = r(&["わたし", "の", "なまえ"]);
+        let cur = r(&["わたし", "の", "なまえは"]); // 先頭2が一致
+        let (_streak, n_stable) = update_stability(&cur, &prev, &[1, 1, 0], 1);
+        assert_eq!(n_stable, 2, "N=1 は直前一致した先頭長 (=2)");
+    }
+
+    /// 安定した先頭長を cap に渡すと、長さ条件と cap の小さい方で頭打ちになる。
+    #[test]
+    fn plan_live_commit_capped_respects_stability_cap() {
+        use super::plan_live_commit_capped;
+        // わたし(3)|の(1)|なまえ(3)|は(1)|なかの(3) = 11 字。閾値5 なら長さ条件では先頭3確定。
+        let segs = [
+            seg("わたし", "私"),
+            seg("の", "の"),
+            seg("なまえ", "名前"),
+            seg("は", "は"),
+            seg("なかの", "中野"),
+        ];
+        // 安定前置 0 → 確定しない (長さ超過でも)。
+        assert_eq!(
+            plan_live_commit_capped(&segs, 5, 0),
+            LiveCommitPlan::default(),
+            "安定前置 0 = 確定しない"
+        );
+        // 安定前置 2 → 長さ条件が3を許しても2で頭打ち。
+        let p = plan_live_commit_capped(&segs, 5, 2);
+        assert_eq!(p.commit_count, 2, "cap 2 で頭打ち (長さ単独なら3)");
+        assert_eq!(p.committed_surface, "私の");
+        assert_eq!(p.committed_reading_chars, 4);
+        // 安定前置が十分大きければ長さ条件版と一致。
+        assert_eq!(
+            plan_live_commit_capped(&segs, 5, usize::MAX),
+            super::plan_live_commit(&segs, 5),
+            "cap が十分大きければ長さ条件版と一致"
+        );
+    }
+
+    /// ライブ変換が「1文節ずつ確定されていく」こと (難所 A・#229) を、実機 controller の
+    /// 毎打鍵ループ (update_stability → plan_live_commit_capped → 確定分だけ窓を前へ) と
+    /// 同じ手順でシミュレートして pin する。安定タイパーが あ・い・う・え・お を 1 文字ずつ
+    /// 打つと、各文節が N=2 打鍵安定した時点で**一度に 1 文節だけ**確定される。
+    #[test]
+    fn live_commit_commits_one_segment_at_a_time() {
+        use super::{plan_live_commit_capped, update_stability};
+        let surf = |r: &'static str| -> &'static str {
+            match r {
+                "あ" => "ア",
+                "い" => "イ",
+                "う" => "ウ",
+                "え" => "エ",
+                "お" => "オ",
+                _ => r,
+            }
+        };
+        const N: u32 = 2; // 2 打鍵連続で安定したら確定 (確度の高い単語だけ)。
+        const THRESHOLD: usize = 1; // 未確定窓を短く保ち、安定しだい確定させる。
+
+        let typed = ["あ", "い", "う", "え", "お"];
+        let mut window: Vec<&str> = Vec::new(); // 現在の未確定窓 (読み列)
+        let mut prev_readings: Vec<String> = Vec::new();
+        let mut prev_streak: Vec<u32> = Vec::new();
+        let mut committed: Vec<String> = Vec::new();
+
+        for ch in typed {
+            window.push(ch); // 新しい 1 文字 = 末尾に新文節 (安定タイパーは再分割しない)
+            let segs: Vec<super::Segment> = window.iter().map(|r| seg(r, surf(r))).collect();
+            let cur: Vec<String> = window.iter().map(|r| (*r).to_string()).collect();
+            let (streak, n_stable) = update_stability(&cur, &prev_readings, &prev_streak, N);
+            let plan = plan_live_commit_capped(&segs, THRESHOLD, n_stable);
+            if plan.commit_count > 0 {
+                assert_eq!(
+                    plan.commit_count, 1,
+                    "確定は常に 1 文節ずつ (いきなり複数は無し)"
+                );
+                committed.push(plan.committed_surface.clone());
+                window.drain(0..plan.commit_count);
+                prev_readings = cur[plan.commit_count..].to_vec();
+                prev_streak = streak[plan.commit_count..].to_vec();
+            } else {
+                prev_readings = cur;
+                prev_streak = streak;
+            }
+        }
+
+        // あ→(2打鍵安定)→ア, い→イ, う→ウ の順に 1 つずつ確定。え・お はまだ窓に残る。
+        assert_eq!(
+            committed,
+            vec!["ア", "イ", "ウ"],
+            "先頭から確度順に 1 文節ずつ確定されていく"
+        );
     }
 
     /// segmented_preferred: 単一文節は false、2 文節で nn 曖昧/訂正/辞書語が無ければ true。
