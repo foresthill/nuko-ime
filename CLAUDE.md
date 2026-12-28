@@ -393,6 +393,16 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
   3. **メニュー「📝「<読み>」を単語登録…」(入力中のみ)**: いま入力中の読みを**事前入力**して設定の登録セクションを開く（表層だけ打てば済む＝「読みを打ち直す手間」を解消）。読みは composition 確定で消えるので**メニュー構築時に退避**して使う（`set_pending_reg_reading`/`take_pending_reg_reading`→`show_settings_with_reading`→`set_reading_prefill`）。
 - 「`け→家` が出ない」系は**この単語登録で一発**（`USER_DICT_BOOST` で即1位）。静的辞書 `system.rs` への個別追記で散らさない（グローバル規約「個別対応は破綻する」）。
 
+### 落とし穴: 登録/学習は「文節読みの完全一致」でのみ効く → 文中の癒着で死ぬ。登録読みを分割ヒントにする（構造修正・2026-12-28）
+
+**「単体はいけるが文でダメ」の構造的正体**（メンテナが長く報告）。登録語（`apply_segment_user_dict`）も頻度学習（`apply_segment_frequency`）も**文節の読みが完全一致したときだけ**効く（#178/#184/#208）。だが文中の自動分割は不安定で、`みもとさまにれんらく` が `みもと｜様似(さまに)｜連絡` と**癒着**すると登録キー `みもとさま` に一致する文節が生まれず、**登録が文中で丸ごと死ぬ**（単体 `みもとさま→御本様` は #1 なのに文中で「身元さまに連絡」。実機 `--explain` で特定）。per-word 登録が徒労に見える技術的理由がこれ。
+
+- **修正**: `resegment_with_hints`（#178・訂正読みを境界ヒントに再分割）のヒント源に**ユーザー辞書の登録読みを追加**。訂正読みは従来どおり `hint_merges_whole_segments`（統合のみ・#106「いか→以下 が 体格 を割る」回帰防止）だが、登録読みは明示的意図なので `hint_touches_boundary`（**端の一方が自然境界に接すれば分割も許可**。両端とも境界内に浮くヒントは #106 と同型なので拒否）で癒着境界を割る。→ `みもとさま` 文節が強制され後段の注入+pin で **`御本様に連絡`**（実機 segmented 連結）。
+- **汎用**: 特定語でなく「**登録したあらゆる語が文中で効く**」構造修正。`system.rs` 個別追記で散らさない。
+- **無回帰**: 新ロジックは `corrections`/`user_dict` 非空（=`--personal`）でのみ発火 → eval（`--personal` なし）は構造的に不変（golden 89.09/segment 85.71/phrase 66.67 一致）。`hint_touches_boundary` の受理/拒否を単体テストで pin。
+- ⚠️ `convert_segmented`（毎 Space）経路を変える＝**実機 smoke 推奨**（controller.rs 不触なので必須ではない）。
+- **残（本丸）**: 「名前を1回教えれば その名前＋敬称の複合が全部組み上がる」には**頻度学習した読みもヒント源に**足す必要（ただし頻度ストアは大きく substring 探索の perf を測る）。名前読みのランキングは人名コーパスブレンド（バケツ①・別タスク）。詳細 [`claudedocs/2026-12-28-single-ok-sentence-ng-segmentation-hints.md`](claudedocs/2026-12-28-single-ok-sentence-ng-segmentation-hints.md)。
+
 ## モデル配布の戦略
 
 - 現状: 各開発者が `make all` でローカル生成
