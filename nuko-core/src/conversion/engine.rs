@@ -187,24 +187,44 @@ fn contains_kanji(surface: &str) -> bool {
 /// 空 (非 akaza ビルド / backend 不在) なら anchor が立たず完全に無変化。候補は消えず順序だけ
 /// 下がる。純粋関数。flat と segmented の両経路から呼ぶ (CLAUDE.md #178/#184)。
 ///
-/// `protected` = ユーザーが手動スコア調整 (#228, ⌥←→) で**明示的に触った表層**の集合。
-/// 手動スコアは「全学習帯より強い明示操作」(`MANUAL_SCORE_MAX` ±2_000_000) なので、規則クラスの
-/// 推論 (#232) がそれを上書きしてはならない。ここで降格対象から外すことで、ユーザーが上げた
-/// 候補 (気が) が単一語 anchor (飢餓) の直下へ引き摺り下ろされ、しかも anchor に連動して動く
-/// (飢餓を ⌥← すると気がも一緒に下がる) バグを根治する (2026-12-17 実機報告)。空集合なら無変化。
+/// `protected` = ユーザーが**明示的に意思表示した表層**の集合 (手動スコア #228 で触った表層 ∪
+/// 頻度学習した表層 ∪ ユーザー辞書の登録表層)。規則クラスの推論 (#232) がそれらを上書きしては
+/// ならない。降格対象から外すことで:
+/// - **手動 (気が #279)**: ユーザーが ⌥← で上げた分割が単一語 anchor (飢餓) の直下へ引き摺り
+///   下ろされるバグの根治 (2026-12-17)。
+/// - **学習 (御本 2026-12-29)**: `みもと→御本` を学習しても 御本 が libakaza の whole_word に
+///   無いため「分割」と誤判定され `身元(anchor)-1` へ沈んで必ず1点負けるバグの根治。学習・登録は
+///   「ユーザーが選んだ単一語」なので降格しない。
+///
+/// さらに `manual_scores`/`reading` を受け取り、**anchor と比較・降格先はすべて手動バイアスを
+/// 除いた base スコアで**計算する。これで anchor (単一語) 自身を ⌥←→ で上げ下げしても、その直下へ
+/// 沈めた分割 (家で) が **anchor に連動して動かない** (「家出を上げ下げすると家でも動く」#279 再発の
+/// 根治、2026-12-29 実機報告)。手動バイアスが無い候補は base==score なので**挙動は完全に不変**。
+///
+/// 降格は「base anchor − 1 (＋その分割自身の手動バイアス)」へ**下げるだけ** (昇格はしない)。
+/// `whole_words` が空 (非 akaza / backend 不在) なら anchor が立たず完全に無変化。純粋関数。
+/// flat と segmented の両経路から呼ぶ (CLAUDE.md #178/#184)。
 fn demote_low_quality_splits(
     cands: &mut [Candidate],
     whole_words: &std::collections::HashSet<String>,
     protected: &std::collections::HashSet<String>,
+    manual_scores: &ManualScoreStore,
+    reading: &str,
 ) {
     if whole_words.is_empty() {
         return;
     }
-    // anchor = 漢字を含む「単一語」候補の最高スコア。これが低品質分割の降格先 (直下)。
+    // base スコア = 現在スコア − その表層の手動バイアス (#228)。anchor 判定・比較・降格先を
+    // すべて base で行うことで、手動で動かした単一語 anchor に分割候補が連動しない。
+    let base = |c: &Candidate| {
+        c.score
+            .saturating_sub(manual_scores.bias(reading, &c.surface))
+    };
+    // anchor = 漢字を含む「単一語」候補の最高 base スコア。これが低品質分割の降格先 (直下)。
     let Some(anchor) = cands
         .iter()
         .filter(|c| contains_kanji(&c.surface) && whole_words.contains(&c.surface))
-        .map(|c| c.score)
+        .map(&base)
         .max()
     else {
         return; // 単一語の漢字 anchor が無い (勉強う 等) → 不発
@@ -212,10 +232,12 @@ fn demote_low_quality_splits(
     let mut changed = false;
     for c in cands.iter_mut() {
         // 漢字を含むが単一語でない (= 連結分割) 候補が anchor と同点以上なら、直下へ降格。
-        // ただしユーザーが手動で触った表層 (protected) は明示操作優先で据え置く。
+        // ただしユーザーが明示的に選んだ表層 (protected) は据え置く。
         let is_split = contains_kanji(&c.surface) && !whole_words.contains(&c.surface);
-        if is_split && c.score >= anchor && !protected.contains(&c.surface) {
-            c.score = anchor.saturating_sub(1);
+        if is_split && base(c) >= anchor && !protected.contains(&c.surface) {
+            // base anchor − 1 へ。分割自身の手動バイアスは保持 (protected 外でも ⌥ の意思は残す)。
+            let bias = manual_scores.bias(reading, &c.surface);
+            c.score = anchor.saturating_sub(1).saturating_add(bias);
             changed = true;
         }
     }
@@ -1291,11 +1313,40 @@ impl ConversionEngine {
         std::collections::HashSet::new()
     }
 
+    /// 低品質分割の降格 (#232) から守る「ユーザーが明示的に選んだ表層」の集合。
+    /// 手動スコア (#228) で触った表層 ∪ 頻度学習した表層 ∪ ユーザー辞書の登録表層。
+    /// これらは「ユーザーが選んだ単一語」なので規則クラスの降格で沈めない (御本/気が の根治)。
+    fn endorsed_protected_surfaces(
+        &self,
+        cands: &[Candidate],
+        reading: &str,
+    ) -> std::collections::HashSet<String> {
+        let mut set = manual_protected_surfaces(cands, &self.manual_scores, reading);
+        // 頻度学習した表層 (この読みで learning に在るもの)。
+        if let Ok(learned) = self
+            .learning
+            .get_candidates(reading, &ConversionContext::new())
+        {
+            set.extend(learned.into_iter().map(|c| c.surface));
+        }
+        // ユーザー辞書の登録表層 (この読み)。
+        for c in self.dictionary.user_dictionary().lookup(reading) {
+            set.insert(c.surface);
+        }
+        set
+    }
+
     /// curate 後の規則クラス後処理 (flat)。segmented 側の文節ループと同じ順序で効かせる。
     /// ① 低品質分割 (#232) を単一語の下へ相対降格 ② 万スケール数+ねん→円 収束 (学習帯は無変化)。
     fn apply_flat_rule_nudges(&self, cands: &mut [Candidate], reading: &str) {
-        let protected = manual_protected_surfaces(cands, &self.manual_scores, reading);
-        demote_low_quality_splits(cands, &self.whole_words_for(reading), &protected);
+        let protected = self.endorsed_protected_surfaces(cands, reading);
+        demote_low_quality_splits(
+            cands,
+            &self.whole_words_for(reading),
+            &protected,
+            &self.manual_scores,
+            reading,
+        );
         boost_manscale_yen_over_year(cands, reading);
     }
 
@@ -1640,9 +1691,14 @@ impl ConversionEngine {
                 for alt in nn_alternate_readings(&seg.reading) {
                     whole_words.extend(backend.whole_word_surfaces(&alt));
                 }
-                let protected =
-                    manual_protected_surfaces(&seg.candidates, &self.manual_scores, &seg.reading);
-                demote_low_quality_splits(&mut seg.candidates, &whole_words, &protected);
+                let protected = self.endorsed_protected_surfaces(&seg.candidates, &seg.reading);
+                demote_low_quality_splits(
+                    &mut seg.candidates,
+                    &whole_words,
+                    &protected,
+                    &self.manual_scores,
+                    &seg.reading,
+                );
             }
             // 万スケールの数+ねん は円(金額)へ収束 (flat と同じ規則。両経路配線 #178/#184)。
             let reading = seg.reading.clone();
@@ -2528,6 +2584,50 @@ mod tests {
         surfaces.iter().map(|s| (*s).to_string()).collect()
     }
 
+    /// 手動バイアス無しの空 `ManualScoreStore` (demote テスト用。base==score で挙動不変)。
+    fn ms() -> ManualScoreStore {
+        ManualScoreStore::new()
+    }
+
+    /// (A) 学習・登録した表層 (protected) は「分割」判定でも降格されない (御本 2026-12-29)。
+    /// 御本 は whole_words に無い (= is_split) が protected なので据え置き → 最上位のまま。
+    #[test]
+    fn demote_spares_protected_learned_surface() {
+        let mut cands = vec![
+            Candidate::new("身元", "みもと").with_score(100),
+            Candidate::new("御本", "みもと").with_score(200), // 学習で持ち上がった
+        ];
+        // whole_words に 身元 のみ (御本 は libakaza の単一語集合に無い = 分割扱いされる)。
+        // だが protected に 御本 を入れる (= 学習/登録した表層) → 降格しない。
+        demote_low_quality_splits(&mut cands, &ww(&["身元"]), &ww(&["御本"]), &ms(), "みもと");
+        // demote は降格が無ければ sort しない (本番は後段で sort)。スコアで検証する。
+        let gohon = cands.iter().find(|c| c.surface == "御本").unwrap();
+        assert_eq!(
+            gohon.score, 200,
+            "学習表層は分割降格されず据え置き (身元-1 に沈まない)"
+        );
+    }
+
+    /// (B) anchor 単一語を手動で上げても、直下へ沈めた分割は **base anchor−1** に固定され、
+    /// 手動ブーストに連動しない (「家出を上げ下げすると家でも動く」#279 再発の根治 2026-12-29)。
+    #[test]
+    fn demote_uses_base_anchor_so_manual_boost_does_not_drag_split() {
+        let mut manual = ManualScoreStore::new();
+        manual.set_bias("いえで", "家出", 100_000); // 家出 を ⌥→ で +100000
+        let mut cands = vec![
+            Candidate::new("家出", "いえで").with_score(100 + 100_000), // anchor (手動ブースト済)
+            Candidate::new("家で", "いえで").with_score(100),           // split (base=anchor base)
+        ];
+        demote_low_quality_splits(&mut cands, &ww(&["家出"]), &ww(&[]), &manual, "いえで");
+        let ied_de = cands.iter().find(|c| c.surface == "家で").unwrap();
+        // base anchor = 100 (手動分を除く) → 家で は 99 に。ブースト後 anchor 100100 には連動しない。
+        assert_eq!(
+            ied_de.score, 99,
+            "家で は base anchor−1 (手動ブーストに連動しない)"
+        );
+        assert_eq!(cands[0].surface, "家出", "家出 は手動で最上位");
+    }
+
     #[test]
     fn contains_kanji_detects_cjk() {
         assert!(contains_kanji("任意"));
@@ -2548,7 +2648,7 @@ mod tests {
             cand("しんい", -100),
         ];
         // 真意 は単一語、新い は単一語でない。
-        demote_low_quality_splits(&mut cands, &ww(&["真意"]), &ww(&[]));
+        demote_low_quality_splits(&mut cands, &ww(&["真意"]), &ww(&[]), &ms(), "");
         assert_eq!(cands[0].surface, "真意", "単一語が最上位に戻る");
         let shin_i = cands.iter().find(|c| c.surface == "新い").unwrap();
         assert!(shin_i.score < 97_500, "新い は anchor の直下へ降格");
@@ -2566,7 +2666,7 @@ mod tests {
             cand("飢餓", 50),      // 単一語 anchor (ユーザーが別途下げた)
             cand("きが", -100),
         ];
-        demote_low_quality_splits(&mut cands, &ww(&["飢餓"]), &ww(&["気が"]));
+        demote_low_quality_splits(&mut cands, &ww(&["飢餓"]), &ww(&["気が"]), &ms(), "");
         assert_eq!(cands[0].surface, "気が", "手動で上げた分割が最上位を維持");
         assert_eq!(
             cands[0].score, 300_155,
@@ -2583,7 +2683,7 @@ mod tests {
             cand("真意", 97_500), // 単一語 anchor
         ];
         // 別の読みの表層を protected にしても、新い は protected でないので降格は効く。
-        demote_low_quality_splits(&mut cands, &ww(&["真意"]), &ww(&["無関係"]));
+        demote_low_quality_splits(&mut cands, &ww(&["真意"]), &ww(&["無関係"]), &ms(), "");
         assert_eq!(
             cands[0].surface, "真意",
             "protected 無しの分割は従来どおり降格"
@@ -2601,7 +2701,7 @@ mod tests {
             cand("の無", 97_000), // 漢字+かな だが単一語でない (ジャンク)
         ];
         // 飲む は単一語、の無 は単一語でない。
-        demote_low_quality_splits(&mut cands, &ww(&["飲む"]), &ww(&[]));
+        demote_low_quality_splits(&mut cands, &ww(&["飲む"]), &ww(&[]), &ms(), "");
         assert_eq!(cands[0].surface, "飲む", "単一語の送りがな語は最上位を維持");
         assert_eq!(
             cands[0].score, 98_000,
@@ -2622,7 +2722,13 @@ mod tests {
         ];
         let before = cands.clone();
         // いずれも単一語 (= 連結分割は無い) → 降格対象ゼロ → 並び不変。
-        demote_low_quality_splits(&mut cands, &ww(&["高い", "高井", "他界"]), &ww(&[]));
+        demote_low_quality_splits(
+            &mut cands,
+            &ww(&["高い", "高井", "他界"]),
+            &ww(&[]),
+            &ms(),
+            "",
+        );
         assert_eq!(cands[0].surface, before[0].surface, "高い が最上位のまま");
         for (a, b) in cands.iter().zip(before.iter()) {
             assert_eq!(a.score, b.score, "全て単一語なのでスコア不変");
@@ -2644,8 +2750,8 @@ mod tests {
         ];
         let before = cands.clone();
         // 明日 を単一語扱い・そうでない (split) 扱い、両方のケースで無変化を確認。
-        demote_low_quality_splits(&mut cands, &ww(&["明日"]), &ww(&[]));
-        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]));
+        demote_low_quality_splits(&mut cands, &ww(&["明日"]), &ww(&[]), &ms(), "");
+        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]), &ms(), "");
         for (a, b) in cands.iter().zip(before.iter()) {
             assert_eq!(a.surface, b.surface, "並び不変");
             assert_eq!(a.score, b.score, "スコア不変 (漢字候補 < 2 なので no-op)");
@@ -2658,7 +2764,7 @@ mod tests {
         let cand = |s: &str, score: i32| Candidate::new(s, "べんきょうう").with_score(score);
         let mut cands = vec![cand("勉強う", 98_000), cand("べんきょうう", -100)];
         // 勉強う は単一語でなく、単一語の漢字 anchor も無い (勉強 は べんきょう) → 空集合。
-        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]));
+        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]), &ms(), "");
         assert_eq!(
             cands[0].surface, "勉強う",
             "anchor が無いので不発 (ⓐ の担当)"
@@ -2671,7 +2777,7 @@ mod tests {
         let cand = |s: &str, score: i32| Candidate::new(s, "しんい").with_score(score);
         let mut cands = vec![cand("新い", 98_000), cand("真意", 97_500)];
         let before = cands.clone();
-        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]));
+        demote_low_quality_splits(&mut cands, &ww(&[]), &ww(&[]), &ms(), "");
         for (a, b) in cands.iter().zip(before.iter()) {
             assert_eq!(a.surface, b.surface);
             assert_eq!(a.score, b.score, "空集合なら無変化");
