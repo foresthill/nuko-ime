@@ -107,6 +107,48 @@ fn is_boundary_particle(c: char) -> bool {
     )
 }
 
+/// 頻度学習読みを「名前源」として採用するゲート (敬称合成 P2)。短い/弱い学習読みの誤割
+/// (#106 級: `かんじ` が `かんじゃ` を割る) を防ぐため、**長さ ≥ 2 文字 かつ count ≥ 2**
+/// (= 一度きりでなく複数回確定した読み) のみ名前候補とする。敬称＋助詞の文脈ゲートと併せて
+/// 二重に守る。登録読み (#292) と違い学習読みは「名前」マークを持たないため、分割の
+/// `consider` 路には足さず、敬称剥がし・表層 pin の名前源に限って使う。
+#[cfg(feature = "akaza")]
+const LEARNED_NAME_MIN_CHARS: usize = 2;
+#[cfg(feature = "akaza")]
+const LEARNED_NAME_MIN_COUNT: u32 = 2;
+
+/// `reading` のどこかに「敬称 + 助詞」のパターンがあるか (安価な事前スキャン)。
+///
+/// 敬称が 1 つも無い読みでは学習読みの名前源スキャンを丸ごと省く (ホットパスの新規コストを
+/// 敬称を含む稀な読みだけに閉じ込める)。コストは O(文字数 × |HONORIFIC_SURFACES|)。
+#[cfg(feature = "akaza")]
+fn reading_has_honorific_particle(reading: &str) -> bool {
+    reading
+        .char_indices()
+        .any(|(i, _)| honorific_particle_boundary(reading, i).is_some())
+}
+
+/// `end` で終わる頻度学習済みの名前読み (ゲート通過) のうち**最長**の開始バイト位置を返す。
+///
+/// 入力 `reading` の `end` までの部分文字列を列挙して [`LearningManager::has_learned_reading`]
+/// を O(1) 引きする (ストア数非依存・入力長依存)。`end` は「敬称＋助詞」の開始位置で呼ぶので、
+/// `Some(start)` なら「学習した名前 (`reading[start..end]`) の直後に敬称が癒着」とみなせる。
+/// 最長一致を返すのは、短い部分 (もと) でなく本来の名前 (みもと) を文節にするため。
+#[cfg(feature = "akaza")]
+fn longest_learned_name_ending_at(
+    learning: &LearningManager,
+    reading: &str,
+    end: usize,
+) -> Option<usize> {
+    // 先頭に近い start ほど長い。最初に見つかった (= 最長の) ゲート通過読みを採用。
+    reading[..end].char_indices().find_map(|(start, _)| {
+        let sub = &reading[start..end];
+        (sub.chars().count() >= LEARNED_NAME_MIN_CHARS
+            && learning.has_learned_reading(sub, LEARNED_NAME_MIN_COUNT))
+        .then_some(start)
+    })
+}
+
 /// `reading[pos..]` が「敬称 + 助詞」で始まるなら、敬称の末尾バイトオフセットを返す。
 ///
 /// 名前ヒント (登録/訂正読み) の直後位置 `pos` で呼び、戻り値の位置に文節境界を足して
@@ -1409,19 +1451,25 @@ impl ConversionEngine {
     /// せんせい/せんぱい) を好ましい表層 ([`HONORIFIC_SURFACES`]) へ固定する。
     ///
     /// 孤立した敬称を libakaza は `さん→三`・`くん→勲`・`ちゃん→チャン` と誤変換する。
-    /// 「名前」= 直前文節の読みが**ユーザー辞書の登録 or 訂正選好に在る**こと (= 明示的に教えた
-    /// 名前) に限定する。登録/訂正が空なら完全 no-op (eval は `--personal` 無しなので不変)。
+    /// 「名前」= 直前文節の読みが**ユーザー辞書の登録 or 訂正選好に在る** (= 明示的に教えた名前)、
+    /// または **頻度学習済み (ゲート通過)** (= 使ううちに覚えた名前、P2) であること。登録/訂正/学習
+    /// がすべて空なら完全 no-op (eval は `--personal` 無しで学習も空なので不変)。
     /// resegment の剥がし ([`Self::resegment_with_hints`]) と別に、**分割の有無に関わらず**
     /// `apply_segment_layers` から常時呼ぶ (自然に `さま｜から` と割れている場合は resegment が
     /// `None` を返すため、剥がし側だけに pin を置くと効かない)。
     #[cfg(feature = "akaza")]
     fn apply_segment_honorific_surface(&self, segmented: &mut super::SegmentedConversion) {
-        if self.dictionary.user_dictionary().is_empty() && self.corrections.is_empty() {
+        if self.dictionary.user_dictionary().is_empty()
+            && self.corrections.is_empty()
+            && self.learning.entry_count() == 0
+        {
             return;
         }
         let is_name_reading = |r: &str| {
             !self.dictionary.user_dictionary().lookup(r).is_empty()
                 || self.corrections.preferences.iter().any(|p| p.reading == r)
+                || (r.chars().count() >= LEARNED_NAME_MIN_CHARS
+                    && self.learning.has_learned_reading(r, LEARNED_NAME_MIN_COUNT))
         };
         for i in 1..segmented.segments.len() {
             let curr_reading = segmented.segments[i].reading.clone();
@@ -2046,13 +2094,21 @@ impl ConversionEngine {
     ///
     /// どちらも最長 (バイト長) を 1 つだけ採用する (現行同様)。
     #[cfg(feature = "akaza")]
+    #[allow(clippy::too_many_lines)] // 名前源の収集 (訂正/登録/学習) を 1 箇所に集約。分割はかえって見通しを損なう。
     fn resegment_with_hints(
         &self,
         backend: &LibakazaBackend,
         reading: &str,
         natural: &SegmentedConversion,
     ) -> Result<Option<SegmentedConversion>> {
-        if self.corrections.is_empty() && self.dictionary.user_dictionary().is_empty() {
+        // 明示的な名前源 (訂正/登録) か、頻度学習した名前＋敬称 (P2) があるときだけ働く。
+        // 学習読みは「名前」マークを持たないので、敬称＋助詞が読みに在るときに限って見る
+        // (= ホットパスの新規コストを敬称を含む稀な読みに閉じ込める)。
+        let has_explicit_source =
+            !self.corrections.is_empty() || !self.dictionary.user_dictionary().is_empty();
+        let maybe_learned_honorific =
+            self.learning.entry_count() > 0 && reading_has_honorific_particle(reading);
+        if !has_explicit_source && !maybe_learned_honorific {
             return Ok(None);
         }
         // 自然分割の境界 (0 と total を含む累積バイトオフセット)。
@@ -2117,6 +2173,32 @@ impl ConversionEngine {
                     name_ends.push(end);
                 }
                 from = from + pos + r.len();
+            }
+        }
+        // P2: 頻度学習した名前 (使ううちに覚えた・登録不要) の直後に「敬称＋助詞」が癒着する
+        // ケース。libakaza が名前を知らないと `みもとさんに` を `身｜もとさん｜に` と割り、
+        // みもと が文節にならない。学習読みは「名前」マークを持たないので、**直後が敬称＋助詞**
+        // という文脈ゲートに限って名前境界を強制する (= #292 の登録読みと同じ force 経路、
+        // ただしトリガは敬称文脈)。敬称が続かない `かんじ→かんじゃ` 等は決して強制されない
+        // (#106 回避)。位置を敬称開始に絞るので部分文字列スキャンは敬称のある稀な読みだけ (有界)。
+        if self.learning.entry_count() > 0 {
+            for (i, _) in reading.char_indices() {
+                if honorific_particle_boundary(reading, i).is_none() {
+                    continue; // i が「敬称＋助詞」の開始でない
+                }
+                let Some(name_start) = longest_learned_name_ending_at(&self.learning, reading, i)
+                else {
+                    continue;
+                };
+                let range = name_start..i;
+                // 名前が自然分割で割れていなければ強制 (身｜もとさん → みもと)。既に割れていれば
+                // force 不要で、下の name_ends への push だけで敬称を剥がす。
+                if hint_touches_boundary(&nat_bounds, &range)
+                    && best.as_ref().map_or(true, |b| range.len() > b.len())
+                {
+                    best = Some(range);
+                }
+                name_ends.push(i); // 名前の直後 = 敬称開始。敬称を独立文節へ剥がす対象。
             }
         }
         let mut peels: Vec<usize> = name_ends
@@ -4608,6 +4690,108 @@ mod tests {
             seg2.segments[1].surface(),
             Some("三"),
             "★ 登録名でない直前文節では無変化 (eval・常用語の回帰ゼロ)"
+        );
+    }
+
+    /// P2: **頻度学習した**名前の直後の敬称も pin する (登録不要・使ううちに覚えた名前)。
+    /// ただし確信度ゲート (count ≥ 2) を満たさない学習読みは名前扱いしない。
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn honorific_surface_pinned_after_learned_name() {
+        use crate::conversion::{Segment, SegmentedConversion};
+
+        let mut engine = ConversionEngine::new().unwrap();
+        let ctx = ConversionContext::new();
+        let mimoto = Candidate::new("御本", "みもと");
+        engine.learning.record(&mimoto, &ctx).unwrap();
+        engine.learning.record(&mimoto, &ctx).unwrap(); // count = 2 ≥ ゲート
+        let cand = |s: &str, r: &str, score: i32| Candidate::new(s, r).with_score(score);
+
+        let mut seg = SegmentedConversion::new(vec![
+            Segment::new("みもと", vec![cand("御本", "みもと", 100)]),
+            Segment::new(
+                "さん",
+                vec![cand("三", "さん", 500), cand("さん", "さん", -90)],
+            ),
+            Segment::new("に", vec![cand("に", "に", 100)]),
+        ]);
+        engine.apply_segment_honorific_surface(&mut seg);
+        assert_eq!(
+            seg.segments[1].surface(),
+            Some("さん"),
+            "★ 学習名 (count≥2) の直後の敬称は さん (三 に誤変換しない)"
+        );
+
+        // 1 回しか確定していない読み (count=1) は確信度ゲート未満 → 名前扱いしない。
+        let mut engine2 = ConversionEngine::new().unwrap();
+        engine2.learning.record(&mimoto, &ctx).unwrap(); // count = 1
+        let mut seg2 = SegmentedConversion::new(vec![
+            Segment::new("みもと", vec![cand("御本", "みもと", 100)]),
+            Segment::new(
+                "さん",
+                vec![cand("三", "さん", 500), cand("さん", "さん", -90)],
+            ),
+        ]);
+        engine2.apply_segment_honorific_surface(&mut seg2);
+        assert_eq!(
+            seg2.segments[1].surface(),
+            Some("三"),
+            "★ count=1 の弱い学習読みは名前扱いせず無変化 (ゲート)"
+        );
+    }
+
+    /// `longest_learned_name_ending_at` は長さ・確信度ゲートを満たす学習読みが `end` で
+    /// 終わるときだけ Some(開始位置)。最長一致を返す。
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn longest_learned_name_ending_at_respects_gates() {
+        let mut learning = LearningManager::new().unwrap();
+        let ctx = ConversionContext::new();
+        let mimoto = Candidate::new("御本", "みもと");
+        learning.record(&mimoto, &ctx).unwrap();
+        learning.record(&mimoto, &ctx).unwrap(); // みもと count=2
+
+        // みもとさまに: みもと(0..9) が end=9 (さま開始) で終わる学習名 → start=0。
+        assert_eq!(
+            longest_learned_name_ending_at(&learning, "みもとさまに", 9),
+            Some(0),
+            "みもと (count≥2) の開始位置 0 を返す (最長一致)"
+        );
+        // 未学習の切れ目では None。
+        assert_eq!(
+            longest_learned_name_ending_at(&learning, "たなかさまに", 9),
+            None,
+            "たなか は未学習"
+        );
+
+        let mut weak = LearningManager::new().unwrap();
+        weak.record(&mimoto, &ctx).unwrap(); // count=1
+        assert_eq!(
+            longest_learned_name_ending_at(&weak, "みもとさまに", 9),
+            None,
+            "count=1 は確信度ゲート未満"
+        );
+    }
+
+    /// `reading_has_honorific_particle` は「敬称＋助詞」が在るときだけ true (事前スキャン)。
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn reading_has_honorific_particle_pre_scan() {
+        assert!(
+            reading_has_honorific_particle("みもとさまに"),
+            "さま＋に を検出"
+        );
+        assert!(
+            reading_has_honorific_particle("みもとさんにいく"),
+            "さん＋に を検出"
+        );
+        assert!(
+            !reading_has_honorific_particle("さんぽにいく"),
+            "さん＋ぽ は敬称＋助詞でない (散歩を守る)"
+        );
+        assert!(
+            !reading_has_honorific_particle("こんにちは"),
+            "敬称を含まない読みは false"
         );
     }
 
