@@ -404,6 +404,20 @@ PR #40 で `convert_k_best(reading, None, k=9)` に切替。各 `KBestPath` が�
 - ⚠️ `convert_segmented`（毎 Space）経路を変える＝**実機 smoke 推奨**（controller.rs 不触なので必須ではない）。
 - **残（本丸）**: 「名前を1回教えれば その名前＋敬称の複合が全部組み上がる」には**頻度学習した読みもヒント源に**足す必要（ただし頻度ストアは大きく substring 探索の perf を測る）。名前読みのランキングは人名コーパスブレンド（バケツ①・別タスク）。詳細 [`claudedocs/2026-12-28-single-ok-sentence-ng-segmentation-hints.md`](claudedocs/2026-12-28-single-ok-sentence-ng-segmentation-hints.md)。
 
+### 落とし穴: 低品質分割の降格(#232)が学習名を潰す/手動で連動する（#293・2026-12-29）
+
+`demote_low_quality_splits`（#232 低品質分割を単一語 anchor の直下へ相対降格）が **frequency/user_dict/manual の後（最後）** に走るため、個人の意思で上げた候補を「低品質分割」と誤認して沈めていた。2症状・同じ根:
+- **(A) 学習名が文中で1点負ける**: `みもと→御本` を学習・登録しても 御本 は libakaza の whole_word 集合に無い → `is_split` 誤判定 → 身元(anchor)-1 へ降格（実測 flat 身元97324/御本97323）。`ほう→方` が効くのは 方 が whole_word にあるから。→ **`protected`（#279 の手動表層）に「頻度学習した表層 ∪ user_dict 登録表層」も加える**（`endorsed_protected_surfaces`）。学習・登録は「ユーザーが選んだ単一語」なので降格しない。
+- **(B) 家出を上げ下げすると家でも連動（#279 再発）**: `家で`(真の split) が `家出(anchor)-1` に張り付き、家出 を ⌥←→ すると anchor が動いて家でが追随。#279 は「触った表層を protected」で直したが **anchor 自身を触る経路**が残っていた。→ **anchor 判定・比較・降格先を手動バイアスを除いた base スコアで計算**（`base = score - manual_bias`）。base anchor-1 へ固定するので連動しない。手動バイアス無しは `base==score` で**完全不変**。
+- flat/segmented 両経路（#178/#184）。pin=`demote_spares_protected_learned_surface`(A)/`demote_uses_base_anchor_so_manual_boost_does_not_drag_split`(B)。無回帰 eval 89.09/85.71/66.67。⚠️ 実機 smoke 推奨。
+
+### 敬称サフィックス合成: 名前を1回教えたら敬称付き複合が文中で組む（#294・2026-12-29）
+
+**「単体はいけるが文でダメ」の #292 の次段**。登録名の**直後の敬称**が文中で化ける（`みもとさまにれんらく→身元様似連絡`、`さん→三`・`くん→勲`）。癒着は **名前でなく「敬称＋助詞」**（`さま`+`に`→`様似`）。libakaza が知る名前（田中/山田）は `田中｜様｜に` と自然に分かれるが、学習・登録名は lattice に無く残りの読みが自由再分割で落ちる。∴**名前判定器は不要・作れない。敬称は閉じた集合**（さま/さん/くん/ちゃん/せんせい/せんぱい）。segmented のみ（複数文節なので flat 対象外）に 2 層:
+- **剥がし**（`resegment_with_hints`）: 名前（登録/訂正読み）の末尾の直後が「敬称＋助詞」なら敬称を独立文節へ割る（`honorific_particle_boundary`+`split_ranges_at`）。**名前が既に自然境界でも発火**（#292 ヒントの `is_exact_natural_segment` 拒否に相乗りすると割れていると素通りした → peel 位置を独立に集める）。**助詞ゲート**（直後が に/は/が/を/と/へ/の/も/で/や/か）で `さんぽ(散歩)` の誤割を防ぐ（#106）。
+- **表層 pin**（`apply_segment_honorific_surface`・`apply_segment_layers` から常時）: 登録名の直後の敬称を好ましい表層（さま→様/さん・くん・ちゃん→かな/せんせい→先生）へ固定。孤立敬称の誤変換（さん→三）を根治。**分割の有無に関わらず常時**（自然に `さま｜から` と割れていると resegment は None を返すため剥がし側 pin では不足だった実測バグ）。「名前」= 直前文節の読みが user_dict 登録 or 訂正選好に在ること。
+- 実機（御本登録）: みもとさまに→御本様に連絡/みもとさんに→御本さんに/みもとくんに→御本くんに/みもとせんせいに→御本先生に。安全: みもとさんぽ→御本散歩。無回帰 `--personal` 空で no-op → eval 89.09/85.71/66.67。414 tests/clippy3/fmt。⚠️ smoke 推奨。詳細 [`claudedocs/2026-12-29-honorific-suffix-composition.md`](claudedocs/2026-12-29-honorific-suffix-composition.md)。**残（P2）**: 頻度学習した名前読みも剥がしの名前源に（ゲート付き）。
+
 ## モデル配布の戦略
 
 - 現状: 各開発者が `make all` でローカル生成
