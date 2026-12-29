@@ -79,6 +79,75 @@ fn force_ranges_with_hint(
     b.windows(2).map(|w| w[0]..w[1]).collect()
 }
 
+/// 敬称の閉じた小集合 (読み → 好ましい表層)。名前の直後に現れたとき独立文節へ剥がす対象。
+///
+/// 名前判定器は作れない・不要 (CLAUDE.md「個別対応は破綻する」/ P1)。敬称は**閉じた集合**なので
+/// 列挙できる。ここに無い敬称は従来挙動 (libakaza が名前を知っていれば自然に分かれる)。
+/// 表層は libakaza が**知っている名前**で出す形に合わせた (田中様/田中さん/山田くん = 実測):
+/// さま→様、さん/くん/ちゃん→かな (孤立文節だと libakaza は さん→三・くん→勲 と誤るので pin する)。
+#[cfg(feature = "akaza")]
+const HONORIFIC_SURFACES: &[(&str, &str)] = &[
+    ("さま", "様"),
+    ("さん", "さん"),
+    ("くん", "くん"),
+    ("ちゃん", "ちゃん"),
+    ("せんせい", "先生"),
+    ("せんぱい", "先輩"),
+];
+
+/// 敬称の直後に来てよい助詞の先頭かな (安全ゲート)。
+///
+/// 敬称を剥がすのは「敬称の直後が助詞」= `名前＋敬称＋助詞` の癒着 (さまに→様似) のときだけ。
+/// `さんぽ(散歩)` の `さん` のように助詞でない字が続くなら剥がさない (#106 級の誤割防止)。
+#[cfg(feature = "akaza")]
+fn is_boundary_particle(c: char) -> bool {
+    matches!(
+        c,
+        'に' | 'は' | 'が' | 'を' | 'と' | 'へ' | 'の' | 'も' | 'で' | 'や' | 'か'
+    )
+}
+
+/// `reading[pos..]` が「敬称 + 助詞」で始まるなら、敬称の末尾バイトオフセットを返す。
+///
+/// 名前ヒント (登録/訂正読み) の直後位置 `pos` で呼び、戻り値の位置に文節境界を足して
+/// 敬称を独立文節へ割る。`さまに→様似` の癒着を防ぐ (P1「名前を1回教えたら敬称付き複合が組む」)。
+#[cfg(feature = "akaza")]
+fn honorific_particle_boundary(reading: &str, pos: usize) -> Option<usize> {
+    let rest = reading.get(pos..)?;
+    for (h, _) in HONORIFIC_SURFACES {
+        if let Some(after) = rest.strip_prefix(*h) {
+            if after.chars().next().is_some_and(is_boundary_particle) {
+                return Some(pos + h.len());
+            }
+        }
+    }
+    None
+}
+
+/// 敬称読みの好ましい表層 ([`HONORIFIC_SURFACES`] の逆引き)。
+#[cfg(feature = "akaza")]
+fn honorific_surface(reading: &str) -> Option<&'static str> {
+    HONORIFIC_SURFACES
+        .iter()
+        .find(|(r, _)| *r == reading)
+        .map(|(_, s)| *s)
+}
+
+/// `ranges` のうち `at` を内部に含む range を `at` で 2 つに割る (他の境界は保つ)。
+#[cfg(feature = "akaza")]
+fn split_ranges_at(ranges: &[std::ops::Range<usize>], at: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    for r in ranges {
+        if r.start < at && at < r.end {
+            out.push(r.start..at);
+            out.push(at..r.end);
+        } else {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
 /// ひらがな / カタカナ / 半角カタカナ / 長音符か (辞書の「語」判定用)。
 fn is_kana_char(c: char) -> bool {
     matches!(c,
@@ -1336,6 +1405,52 @@ impl ConversionEngine {
         set
     }
 
+    /// P1 敬称表層 pin: **名前 (登録/訂正読み) の直後**の敬称文節 (さま/さん/くん/ちゃん/
+    /// せんせい/せんぱい) を好ましい表層 ([`HONORIFIC_SURFACES`]) へ固定する。
+    ///
+    /// 孤立した敬称を libakaza は `さん→三`・`くん→勲`・`ちゃん→チャン` と誤変換する。
+    /// 「名前」= 直前文節の読みが**ユーザー辞書の登録 or 訂正選好に在る**こと (= 明示的に教えた
+    /// 名前) に限定する。登録/訂正が空なら完全 no-op (eval は `--personal` 無しなので不変)。
+    /// resegment の剥がし ([`Self::resegment_with_hints`]) と別に、**分割の有無に関わらず**
+    /// `apply_segment_layers` から常時呼ぶ (自然に `さま｜から` と割れている場合は resegment が
+    /// `None` を返すため、剥がし側だけに pin を置くと効かない)。
+    #[cfg(feature = "akaza")]
+    fn apply_segment_honorific_surface(&self, segmented: &mut super::SegmentedConversion) {
+        if self.dictionary.user_dictionary().is_empty() && self.corrections.is_empty() {
+            return;
+        }
+        let is_name_reading = |r: &str| {
+            !self.dictionary.user_dictionary().lookup(r).is_empty()
+                || self.corrections.preferences.iter().any(|p| p.reading == r)
+        };
+        for i in 1..segmented.segments.len() {
+            let curr_reading = segmented.segments[i].reading.clone();
+            let Some(surface) = honorific_surface(&curr_reading) else {
+                continue;
+            };
+            if !is_name_reading(&segmented.segments[i - 1].reading) {
+                continue;
+            }
+            let seg = &mut segmented.segments[i];
+            let max_other = seg
+                .candidates
+                .iter()
+                .filter(|c| c.surface != surface)
+                .map(|c| c.score)
+                .max()
+                .unwrap_or(0);
+            let floor = max_other.saturating_add(1);
+            if let Some(c) = seg.candidates.iter_mut().find(|c| c.surface == surface) {
+                c.score = c.score.max(floor);
+            } else {
+                seg.candidates
+                    .push(Candidate::new(surface, &curr_reading).with_score(floor));
+            }
+            seg.candidates.sort_by_key(|c| std::cmp::Reverse(c.score));
+            seg.select(0);
+        }
+    }
+
     /// curate 後の規則クラス後処理 (flat)。segmented 側の文節ループと同じ順序で効かせる。
     /// ① 低品質分割 (#232) を単一語の下へ相対降格 ② 万スケール数+ねん→円 収束 (学習帯は無変化)。
     fn apply_flat_rule_nudges(&self, cands: &mut [Candidate], reading: &str) {
@@ -1661,6 +1776,11 @@ impl ConversionEngine {
         apply_segment_frequency(segmented, &self.learning, &self.context_freq);
         // 単語登録 (ユーザー辞書) を文節ごとに注入して最優先に (「け→家 が文中で出ない」2026-11)。
         apply_segment_user_dict(segmented, &self.dictionary);
+        // P1 敬称表層 pin: **名前 (登録/訂正読み) の直後**の敬称文節 (さま/さん/くん…) を好ましい
+        // 表層 (様/さん/くん) に固定する。孤立した敬称を libakaza は さん→三・くん→勲・ちゃん→チャン
+        // と誤るため。resegment の剥がしと違い**分割の有無に関わらず**ここで常時効かせる (自然に
+        // さま｜から と割れている場合 resegment は None を返し剥がし側 pin が走らないため)。
+        self.apply_segment_honorific_surface(segmented);
         // 手動スコア調整 (#228, ⌥←→ / ⇧↑): flat と同じ手動バイアスを文節候補へ当てる。
         apply_segment_manual_scores(segmented, &self.manual_scores);
         // 旧字体モード: 各文節の候補に旧字体版を追加 (OFF 既定なら無変化)。
@@ -1974,11 +2094,49 @@ impl ConversionEngine {
         for e in self.dictionary.user_dictionary().all_entries() {
             consider(e.reading.as_str(), true, &mut best);
         }
-        let Some(hint) = best else {
-            return Ok(None);
-        };
 
-        let forced = force_ranges_with_hint(&nat_bounds, total, &hint);
+        // P1 敬称剥がし: 名前 (登録/訂正読み) の**直後が「敬称＋助詞」**なら敬称を独立文節へ割る。
+        // 「名前の末尾位置」= ヒント再分割の end ＋ 登録読みが**自然境界で終わる**位置
+        // (みもと が既に自然に切れている = ヒント不要でも、残りが `さまに→様似｜連絡` と癒着する)。
+        // 田中/山田 のように libakaza が知る名前は自然に `田中｜様｜に` と分かれるが、学習・登録した
+        // 名前では分かれない。敬称は閉じた集合なので、名前の直後に限って剥がす = 安全。助詞ゲートで
+        // `さんぽ(散歩)` 等の誤割を防ぐ (#106)。
+        let mut name_ends: Vec<usize> = Vec::new();
+        if let Some(h) = &best {
+            name_ends.push(h.end);
+        }
+        for e in self.dictionary.user_dictionary().all_entries() {
+            let r = e.reading.as_str();
+            if r.chars().count() < 2 {
+                continue;
+            }
+            let mut from = 0usize;
+            while let Some(pos) = reading[from..].find(r) {
+                let end = from + pos + r.len();
+                if nat_bounds.contains(&end) {
+                    name_ends.push(end);
+                }
+                from = from + pos + r.len();
+            }
+        }
+        let mut peels: Vec<usize> = name_ends
+            .iter()
+            .filter_map(|&e| honorific_particle_boundary(reading, e))
+            .collect();
+        peels.sort_unstable();
+        peels.dedup();
+
+        if best.is_none() && peels.is_empty() {
+            return Ok(None);
+        }
+
+        let mut forced = match &best {
+            Some(hint) => force_ranges_with_hint(&nat_bounds, total, hint),
+            None => nat_bounds.windows(2).map(|w| w[0]..w[1]).collect(),
+        };
+        for &p in &peels {
+            forced = split_ranges_at(&forced, p);
+        }
         // 自然分割と同じなら再変換不要。
         let nat_ranges: Vec<std::ops::Range<usize>> =
             nat_bounds.windows(2).map(|w| w[0]..w[1]).collect();
@@ -4363,6 +4521,93 @@ mod tests {
         assert!(
             hint_touches_boundary(&[0, 3, 12], &(0..12)),
             "統合ヒントも端が境界に接するので受理"
+        );
+    }
+
+    /// P1 敬称剥がし: 名前ヒント直後の「敬称＋助詞」だけを剥がし、助詞でない続きは剥がさない。
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn honorific_particle_boundary_peels_only_before_particle() {
+        // みもと(0..9) の直後 さま + 助詞 に → 敬称末尾 15 を返す (さま｜に へ割る)。
+        let r = "みもとさまにれんらく";
+        assert_eq!(
+            honorific_particle_boundary(r, 9),
+            Some(15),
+            "★ 名前の直後 さま＋に は敬称を剥がす (さまに→様似 の癒着を防ぐ)"
+        );
+        // さんぽ(散歩) の さん は直後が ぽ (助詞でない) → 剥がさない (#106 級の誤割防止)。
+        assert_eq!(
+            honorific_particle_boundary("みもとさんぽ", 9),
+            None,
+            "★ 敬称の後が助詞でない (さんぽ) なら剥がさない"
+        );
+        // 敬称が末尾 (みもとさま) は force_ranges が既に さま を分けるので対象外。
+        assert_eq!(
+            honorific_particle_boundary("みもとさま", 9),
+            None,
+            "敬称が末尾 (助詞が続かない) なら剥がさない"
+        );
+    }
+
+    /// `split_ranges_at` は `at` を含む range だけを 2 分割し、他の境界は保つ。
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn split_ranges_at_splits_containing_range_only() {
+        // みもと|さまに|れんらく を 15 (さま末尾) で割る → みもと|さま|に|れんらく。
+        let before = vec![0..9, 9..21, 21..30];
+        assert_eq!(
+            split_ranges_at(&before, 15),
+            vec![0..9, 9..15, 15..21, 21..30],
+            "★ 15 を含む 9..21 だけが 9..15 と 15..21 に割れ、他は不変"
+        );
+        // 既存境界上 (9) で割っても無変化。
+        assert_eq!(split_ranges_at(&before, 9), before, "境界上は no-op");
+    }
+
+    /// P1 敬称表層 pin: 登録名の直後の敬称は好ましい表層 (さん)。登録名でない直前では無変化。
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn honorific_surface_pinned_only_after_registered_name() {
+        use crate::conversion::{Segment, SegmentedConversion};
+        use crate::dictionary::UserEntry;
+
+        let mut engine = ConversionEngine::new().unwrap();
+        engine
+            .dictionary_mut()
+            .user_dictionary_mut()
+            .add(UserEntry::new("御本", "みもと"))
+            .unwrap();
+        let cand = |s: &str, r: &str, score: i32| Candidate::new(s, r).with_score(score);
+
+        // 御本(みもと) の直後 さん 文節 (libakaza は 三 を高スコアで返しがち) → さん に pin。
+        let mut seg = SegmentedConversion::new(vec![
+            Segment::new("みもと", vec![cand("御本", "みもと", 100)]),
+            Segment::new(
+                "さん",
+                vec![cand("三", "さん", 500), cand("さん", "さん", -90)],
+            ),
+            Segment::new("に", vec![cand("に", "に", 100)]),
+        ]);
+        engine.apply_segment_honorific_surface(&mut seg);
+        assert_eq!(
+            seg.segments[1].surface(),
+            Some("さん"),
+            "★ 登録名の直後の敬称は さん (三 に誤変換しない)"
+        );
+
+        // 直前が登録名でない (みと=未登録) なら触らない (常用の 三 を壊さない)。
+        let mut seg2 = SegmentedConversion::new(vec![
+            Segment::new("みと", vec![cand("みと", "みと", 100)]),
+            Segment::new(
+                "さん",
+                vec![cand("三", "さん", 500), cand("さん", "さん", -90)],
+            ),
+        ]);
+        engine.apply_segment_honorific_surface(&mut seg2);
+        assert_eq!(
+            seg2.segments[1].surface(),
+            Some("三"),
+            "★ 登録名でない直前文節では無変化 (eval・常用語の回帰ゼロ)"
         );
     }
 
