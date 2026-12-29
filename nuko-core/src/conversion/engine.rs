@@ -36,6 +36,26 @@ fn hint_merges_whole_segments(nat_bounds: &[usize], range: &std::ops::Range<usiz
     starts_at_bound && ends_at_bound && has_internal_bound
 }
 
+/// 分割も許す「明示的意図」ヒント (ユーザー辞書の登録読み) の受理条件。
+///
+/// `hint_merges_whole_segments` (= 両端とも自然境界・内部境界あり = 統合のみ) と違い、
+/// **端の少なくとも一方が自然境界に接していれば**受理する (= 自然分割が誤って癒着した
+/// 境界を割れる)。例: `みもとさまにれんらく` が `みもと｜様似(さまに)｜連絡` と癒着しても、
+/// 登録読み `みもとさま` (start=0 が境界) を受理して `みもとさま｜に｜連絡` へ割れる。
+///
+/// ただし **両端とも境界内に浮く** ヒントは拒否する (#106 回帰防止: 短い共通語
+/// `いか→以下` が `体格(たいかく)` の内側 3..9 に浮いて `た｜以下｜く` と破壊したのと同型を、
+/// ユーザー辞書経由でも防ぐ)。単一の自然文節そのものは no-op なので除外する。
+#[cfg(feature = "akaza")]
+fn hint_touches_boundary(nat_bounds: &[usize], range: &std::ops::Range<usize>) -> bool {
+    let starts_at_bound = nat_bounds.contains(&range.start);
+    let ends_at_bound = nat_bounds.contains(&range.end);
+    let has_internal_bound = nat_bounds.iter().any(|&b| b > range.start && b < range.end);
+    // 単一の自然文節 (両端境界・内部境界なし) は強制しても無変化なので対象外。
+    let is_exact_natural_segment = starts_at_bound && ends_at_bound && !has_internal_bound;
+    (starts_at_bound || ends_at_bound) && !is_exact_natural_segment
+}
+
 /// hint の内側にある自然境界は除去し、hint の両端を境界に加える。hint の外側は
 /// 自然境界を保つ。結果は 0..total を隙間なく覆う。
 #[cfg(feature = "akaza")]
@@ -1825,12 +1845,30 @@ impl ConversionEngine {
         Ok(Some(re))
     }
 
-    /// 学習した読み (訂正) を分割境界のヒントにして再分割する。
+    /// 学習した読み (訂正) と**ユーザー辞書の登録読み**を分割境界のヒントにして再分割する。
     ///
-    /// `natural` の自然分割に対し、訂正読み (2 文字以上) が `reading` の部分文字列として
-    /// 現れ、かつ**単一の自然文節になっていない**（誤分割で跨いでいる）ものを探し、
-    /// 最長のものをその読みが 1 文節になるよう強制境界を作って再変換する。
+    /// `natural` の自然分割に対し、ヒント読み (2 文字以上) が `reading` の部分文字列として
+    /// 現れるものを探し、最長のものをその読みが 1 文節になるよう強制境界を作って再変換する。
     /// ヒントが無い / 自然分割と同じなら `None`（再変換しない）。
+    ///
+    /// # なぜ登録読みもヒントにするか (#291 follow-up・構造的修正)
+    ///
+    /// 登録語も学習も **文節の読みが完全一致** したときだけ効く (apply_segment_user_dict /
+    /// apply_segment_frequency)。だが文中の自動分割は不安定で、`みもとさまにれんらく` が
+    /// `みもと｜様似(さまに)｜連絡` と**癒着**すると、登録キー `みもとさま` に一致する文節が
+    /// 生まれず登録が**文中で死ぬ** (単体では 御本様 #1 なのに文中で 身元さまに連絡 になる、を
+    /// 実機計測で確認)。= ユーザーが報告し続けた「単体はいけるが文でダメ」の正体。登録読みを
+    /// 境界ヒントに流せば `みもとさま` 文節が強制され、後段の注入+pin で文中でも 御本様 が #1 になる。
+    ///
+    /// # 2 種類のヒントと安全性
+    ///
+    /// - **訂正読み**: `hint_merges_whole_segments` (統合のみ)。自然文節を**分割**するヒントは
+    ///   採らない (2026-09-29 回帰: 短い共通語「いか→以下」が「体格→た以下く」と破壊した #106)。
+    /// - **ユーザー辞書の登録読み**: 明示的な意図なので `hint_touches_boundary` (端の一方が
+    ///   自然境界に接すれば分割も許可)。ただし**両端とも境界内に浮く**ヒントは拒否 = #106 と
+    ///   同型の破壊をユーザー辞書経由でも防ぐ。
+    ///
+    /// どちらも最長 (バイト長) を 1 つだけ採用する (現行同様)。
     #[cfg(feature = "akaza")]
     fn resegment_with_hints(
         &self,
@@ -1838,7 +1876,7 @@ impl ConversionEngine {
         reading: &str,
         natural: &SegmentedConversion,
     ) -> Result<Option<SegmentedConversion>> {
-        if self.corrections.is_empty() {
+        if self.corrections.is_empty() && self.dictionary.user_dictionary().is_empty() {
             return Ok(None);
         }
         // 自然分割の境界 (0 と total を含む累積バイトオフセット)。
@@ -1850,30 +1888,35 @@ impl ConversionEngine {
         }
         let total = reading.len();
 
-        // ヒント候補: 訂正読み (2 文字以上) で reading に部分一致し、**自然境界の run を
-        // ちょうど覆う** (= 隣接文節を統合するだけ) もの。最長 (バイト長) を採用する。
-        //
-        // ★ merge-only 制約 (2026-09-29 回帰修正): 自然文節を **分割** するヒントは採用しない。
-        //   「いか→以下」のような短い共通語が「体格(たいかく)→た以下く」「生活→背以下つ」と
-        //   無関係語を破壊した (ユーザー報告「急に精度が糞化した」)。統合 (ざびさん) は安全だが
-        //   分割は危険なので、両端が自然境界に一致するヒントだけに限定する。
+        // ヒント候補を 2 源から集め、最長 (バイト長) を 1 つ採用する。各源で受理条件が違う
+        // (訂正=統合のみ / 登録=端が境界に接すれば分割可)。
         let mut best: Option<std::ops::Range<usize>> = None;
-        for p in &self.corrections.preferences {
-            let r = p.reading.as_str();
+        let consider = |r: &str, allow_split: bool, best: &mut Option<std::ops::Range<usize>>| {
             if r.chars().count() < 2 {
-                continue;
+                return;
             }
             let mut from = 0usize;
             while let Some(pos) = reading[from..].find(r) {
                 let start = from + pos;
                 let range = start..start + r.len();
-                if hint_merges_whole_segments(&nat_bounds, &range)
-                    && best.as_ref().map_or(true, |b| range.len() > b.len())
-                {
-                    best = Some(range.clone());
+                let ok = if allow_split {
+                    hint_touches_boundary(&nat_bounds, &range)
+                } else {
+                    hint_merges_whole_segments(&nat_bounds, &range)
+                };
+                if ok && best.as_ref().map_or(true, |b| range.len() > b.len()) {
+                    *best = Some(range.clone());
                 }
                 from = start + r.len();
             }
+        };
+        // 訂正読み: 統合のみ (従来挙動を変えない)。
+        for p in &self.corrections.preferences {
+            consider(p.reading.as_str(), false, &mut best);
+        }
+        // ユーザー辞書の登録読み: 端が境界に接すれば分割も許可 (明示的意図)。
+        for e in self.dictionary.user_dictionary().all_entries() {
+            consider(e.reading.as_str(), true, &mut best);
         }
         let Some(hint) = best else {
             return Ok(None);
@@ -4182,6 +4225,38 @@ mod tests {
         assert!(
             !hint_merges_whole_segments(&[0, 6, 12], &(0..6)),
             "内側境界の無い hint は統合しない"
+        );
+    }
+
+    #[cfg(feature = "akaza")]
+    #[test]
+    fn hint_touches_boundary_allows_one_sided_split_rejects_floating() {
+        // みもとさまにれんらく が みもと(0..9)｜様似さまに(9..18)｜連絡(18..30) と癒着。
+        // 登録読み みもとさま(0..15) は start=0 が境界・end=15 は さまに の途中だが、
+        // 端の一方が境界に接する → 受理 (みもとさま｜に｜連絡 へ割れる)。
+        let nb = vec![0, 9, 18, 30];
+        assert!(
+            hint_touches_boundary(&nb, &(0..15)),
+            "端の一方 (start=0) が境界に接する分割ヒントは受理"
+        );
+
+        // #106 と同型: 体格(たいかく) [たい(0..6)][かく(6..12)] に いか(3..9) が
+        // 両端とも境界内に浮く → 拒否 (ユーザー辞書経由でも 体格 を壊さない)。
+        assert!(
+            !hint_touches_boundary(&[0, 6, 12], &(3..9)),
+            "★ 両端とも境界内に浮くヒントは拒否 (#106 の破壊を防ぐ)"
+        );
+
+        // 単一の自然文節そのもの (両端境界・内部境界なし) は強制しても無変化 → 対象外。
+        assert!(
+            !hint_touches_boundary(&[0, 6, 12], &(0..6)),
+            "単一の自然文節は no-op なので対象外"
+        );
+
+        // 統合 (ざびさん 0..12, 両端境界・内部に 3) も端が接するので受理 (統合も安全)。
+        assert!(
+            hint_touches_boundary(&[0, 3, 12], &(0..12)),
+            "統合ヒントも端が境界に接するので受理"
         );
     }
 
