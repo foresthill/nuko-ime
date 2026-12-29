@@ -289,6 +289,19 @@ impl LearningManager {
     pub fn entry_count(&self) -> usize {
         self.frequency_data.read().values().map(|v| v.len()).sum()
     }
+
+    /// `reading` が頻度学習済みで、いずれかの表層が `min_count` 回以上確定されているか。
+    ///
+    /// 名前源の確信度ゲート用 (敬称合成 P2)。全ストア走査でなく **HashMap を 1 回引く** だけ
+    /// (ストア数非依存・1 ロック)。入力読みの部分文字列を列挙してこれを呼ぶことで、
+    /// 「入力長依存・ストア数非依存」の有界コストに保つ。
+    #[must_use]
+    pub fn has_learned_reading(&self, reading: &str, min_count: u32) -> bool {
+        self.frequency_data
+            .read()
+            .get(reading)
+            .is_some_and(|entries| entries.iter().any(|e| e.count >= min_count))
+    }
 }
 
 impl Default for LearningManager {
@@ -312,6 +325,31 @@ mod tests {
         let candidates = manager.get_candidates("にほん", &context).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].surface, "日本");
+    }
+
+    #[test]
+    fn has_learned_reading_respects_count_gate() {
+        let mut manager = LearningManager::new().unwrap();
+        let context = ConversionContext::default();
+        let c = Candidate::new("御本", "みもと");
+        manager.record(&c, &context).unwrap(); // count = 1
+        assert!(
+            manager.has_learned_reading("みもと", 1),
+            "count=1 は min_count=1 を満たす"
+        );
+        assert!(
+            !manager.has_learned_reading("みもと", 2),
+            "count=1 は min_count=2 を満たさない (確信度ゲート)"
+        );
+        manager.record(&c, &context).unwrap(); // count = 2
+        assert!(
+            manager.has_learned_reading("みもと", 2),
+            "2 回確定で min_count=2 を満たす"
+        );
+        assert!(
+            !manager.has_learned_reading("しらない", 1),
+            "未学習の読みは false"
+        );
     }
 
     #[test]
