@@ -59,6 +59,13 @@ pub struct LibakazaBackend {
     /// `clone` を返すので呼び出し側の後続ミューテーション (pick_best / apply) はキャッシュを汚さない。
     /// 強制境界版 (`convert_segmented_forced`) は範囲依存なので**キャッシュしない**。
     segmented_cache: Mutex<std::collections::HashMap<String, SegmentedConversion>>,
+    /// `best_path_score(reading)` (= k=1 Viterbi の最良パススコア) のメモ化。
+    /// (model, reading) だけに依存する純関数なのでキャッシュしても結果は不変。
+    /// `pick_best_nn_alternate_segmentation` が原文＋な行代替ごとに呼ぶが、このスコアは
+    /// backend 内部の lattice 幅 (= 語彙密度) に比例する未メモ化コストで、語彙を増やすと
+    /// 候補数に超線形で膨らむ (2026-12 計測: 4x 語彙で `にほんごにゅうりょく…` warm 25→228ms。
+    /// 真因は 100% ここ)。同じ読みの 2 回目以降 (打ち直し・再変換・共通代替) は探索ゼロになる。
+    best_path_score_cache: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 /// `whole_word_cache` のエントリ上限。超えたら丸ごとクリアして作り直す (session 内の読み異種数は
@@ -67,6 +74,9 @@ const WHOLE_WORD_CACHE_CAP: usize = 16_384;
 
 /// `segmented_cache` のエントリ上限。意味は `WHOLE_WORD_CACHE_CAP` と同じ (暴走防止の安全弁)。
 const SEGMENTED_CACHE_CAP: usize = 16_384;
+
+/// `best_path_score_cache` のエントリ上限。意味は `WHOLE_WORD_CACHE_CAP` と同じ (暴走防止の安全弁)。
+const BEST_PATH_SCORE_CACHE_CAP: usize = 16_384;
 
 impl LibakazaBackend {
     /// モデルディレクトリを指定してバックエンドを構築する。
@@ -117,6 +127,7 @@ impl LibakazaBackend {
             model_dir,
             whole_word_cache: Mutex::new(std::collections::HashMap::new()),
             segmented_cache: Mutex::new(std::collections::HashMap::new()),
+            best_path_score_cache: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -237,8 +248,21 @@ impl LibakazaBackend {
         if reading.is_empty() {
             return None;
         }
+        // メモ化ヒット: (model, reading) 純関数なので使い回して可 (結果不変)。
+        if let Ok(cache) = self.best_path_score_cache.lock() {
+            if let Some(&hit) = cache.get(reading) {
+                return Some(hit);
+            }
+        }
         let paths = self.engine.convert_k_best(reading, None, 1).ok()?;
-        paths.first().map(|p| i64::from(cost_to_score(p.cost)))
+        let score = paths.first().map(|p| i64::from(cost_to_score(p.cost)))?;
+        if let Ok(mut cache) = self.best_path_score_cache.lock() {
+            if cache.len() >= BEST_PATH_SCORE_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(reading.to_string(), score);
+        }
+        Some(score)
     }
 
     /// `reading` ちょうどを **1 語でカバーする「漢字を含む辞書語」** が k-best パスに
