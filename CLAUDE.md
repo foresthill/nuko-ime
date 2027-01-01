@@ -84,6 +84,27 @@ killall NukoIME
 
 `--debug` モードは謎 crash の調査用。`panic=abort`+`strip` のリリースと違い、objc2 の `panic_verify` と `RUST_BACKTRACE=full` が panic 箇所を `file:line` で吐く。crash 後 `/tmp/nuko_smoke_debug.log` を読む。
 
+### 「追加済みなのに打てない」= imklaunchagent の異常終了 BAN（予防＝SIGTERM を SIGKILL へ変換）
+
+「再インストール後、入力ソースに ぬこIME は居るのに日本語が打てない。ソース切替も PID kill も
+`pkill -x imklaunchagent` も `TISRegisterInputSource` も効かない」= **imklaunchagent の異常終了
+カウントによる BAN** が最有力（二次ソース [msime #11231](https://github.com/metasequoiaime/msime/pull/11231)：
+短時間に閾値回 異常終了すると以後全アプリが IME を拒否。再インストールでは消えず**ログアウト／
+再起動でのみ解除**。クラッシュ/SIGTERM/exit(0) はカウント、**SIGKILL(signal 9) だけ非カウント**）。
+
+- **予防（実装済）**: NukoIME は起動時に SIGTERM を捕捉し**自プロセスに SIGKILL**して非カウント終了にする
+  （`main.rs::install_noncounted_sigterm`）。→ 開発の `install.sh`(`killall`=SIGTERM) 再反映でカウントが
+  積み上がらない。install.sh は SIGTERM のままでよい（外から `kill -9` は #278 遅延保存の flush 拡張余地を潰す）。
+  flush はハンドラ内では async-signal-unsafe なので行わない（idle flush 済みが前提）。
+- **診断の罠**: 入力ソースの有効判定は **System Settings の GUI が正**。`defaults read … AppleEnabledInputSources`
+  は cfprefsd キャッシュで古いことがある（これで「消えた」と誤診した）。`nuko-*.ips` は `nuko` **CLI** の
+  debug panic で IME 本体とは別物。2つの失敗モード（A: stale マッピング＝`pkill -x imklaunchagent` で no-logout 回復 /
+  B: 異常終了 BAN＝ログアウト/再起動のみ）を混同しない。
+- ⚠️ nuko-macos の終了処理＝IMK ライフサイクルに触れる。**実機 smoke 必須**（復旧後に install → 打てる /
+  再インストールを繰り返しても打てなくならない を確認するまで v を上げない）。詳細・一次/二次ソース区別・
+  復旧手順は [`claudedocs/2027-01-01-imk-abnormal-death-ban.md`](claudedocs/2027-01-01-imk-abnormal-death-ban.md)、
+  memory [[nuko-ime-imklaunchagent-ban]]。関連 memory [[nuko-ime-never-manual-open-ime]] / [[nuko-ime-install-reregister]]。
+
 ## 確定した技術的落とし穴 (一次ソース確認済)
 
 ### 1. IMKCandidates は使えない
