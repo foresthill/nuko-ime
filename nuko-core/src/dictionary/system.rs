@@ -794,6 +794,7 @@ static READING_TO_SURFACE: Lazy<HashMap<String, Vec<(String, String)>>> = Lazy::
         ("ゆき", vec![("❄️", "記号"), ("雪", "名詞")]),
         ("たいよう", vec![("☀️", "記号"), ("太陽", "名詞")]),
         ("つき", vec![("🌙", "記号"), ("月", "名詞")]),
+        ("よる", vec![("🌃", "記号"), ("🌙", "記号")]), // 夜→夜 は libakaza が出す
     ];
 
     for (reading, surfaces) in entries {
@@ -1073,6 +1074,7 @@ mod tests {
             "ごめんなさい→ごめんなさい も残る"
         );
         assert!(has("すみません", "🙇"), "すみません→🙇 (謝り)");
+        assert!(has("よる", "🌃"), "よる→🌃 (夜)");
         assert!(has("きらきら", "✨"), "きらきら→✨");
         assert!(has("おめでとう", "🎉"), "おめでとう→🎉");
         assert!(has("だめ", "🙅"), "だめ→🙅");
